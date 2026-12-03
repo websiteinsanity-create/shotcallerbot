@@ -5,6 +5,12 @@ for (const item of list(process.env.BRIDGE_PARTNERS)) {
   const [a,b] = item.split("=").map(x => x.trim());
   if (a && b) bridgePartners.set(a,b);
 }
+const partyCloseDestinations = new Map();
+for (const item of list(process.env.PARTY_CLOSE_DESTINATIONS)) {
+  const match = /^(\d{15,25})\s*=\s*(\d{15,25})$/.exec(item);
+  if (!match) throw Error("PARTY_CLOSE_DESTINATIONS must contain guildId=channelId pairs.");
+  partyCloseDestinations.set(match[1], match[2]);
+}
 module.exports = {
   mainToken: process.env.MAIN_BOT_TOKEN,
   clientId: process.env.CLIENT_ID,
@@ -20,14 +26,21 @@ module.exports = {
   partyPlacement: (process.env.PARTY_PLACEMENT || "inplace").toLowerCase() === "category" ? "category" : "inplace",
   // Where the bot keeps its small list of the channels it created (so leftovers can be found after a restart).
   dataDir: process.env.DATA_DIR || "./data",
+  // Activation is deliberately absent in this candidate until measured Discord voice validation.
+  musicEnabled: false,
+  musicDecoderPath: process.env.SHOTCALLER_FFMPEG_PATH || undefined,
   // Where the Shotcaller category sits in the channel list (0 = very top). Leave unset to put it wherever you
   // dragged it — the bot reuses the same category every game, so a manual drag sticks.
   partyCategoryPosition: (() => { const r = process.env.PARTY_CATEGORY_POSITION; return r !== undefined && r.trim() !== "" && Number.isInteger(Number(r)) && Number(r) >= 0 ? Number(r) : null; })(),
   additionalCallerRoleName: process.env.ADDITIONAL_CALLER_ROLE_NAME || "Shotcaller-People",
   bridgePartners,
+  partyCloseDestinations,
   insanityGuildId:process.env.INSANITY_GUILD_ID || '',
   allianceGuildId:process.env.ALLIANCE_GUILD_ID || '',
   port: Number(process.env.PORT || 8787),
+  // SEC-5: address the health/control HTTP server binds to. Unset (default) keeps the previous behaviour of
+  // listening on all interfaces. Set e.g. BIND_ADDRESS=127.0.0.1 when only a local proxy calls the API.
+  bindAddress: process.env.BIND_ADDRESS || undefined,
   // How long a speaker must be silent before their relayed stream is ended.
   whisperSilenceMs: Number(process.env.WHISPER_SILENCE_MS || 700),
   // How long a single additional-caller callout stays open (button press, or a held priority key)

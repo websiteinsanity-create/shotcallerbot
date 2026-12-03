@@ -1,6 +1,6 @@
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const {PassThrough}=require('node:stream');
-const {AudioRouter}=require('../src/audio');
+const {AudioRouter,prioritySourceIsCurrent}=require('../src/audio');
 const {MainCaller}=require('../src/main-caller');
 const {OpusEncoder}=require('@discordjs/opus');
 const MAIN='100000000000000001',EXTRA='100000000000000002';
@@ -31,3 +31,67 @@ test('loss of a source receiver cannot continue forwarding buffered source audio
 test('late speaking events from disconnected or replaced source receivers are discarded',()=>{const h=harness(MAIN);try{h.s.relays[0].connection.state.status='disconnected';h.s.audio.broadcast(MAIN,0,h.receiver);assert.equal(h.outputs.length,0);h.s.relays[0].connection={state:{status:'ready'},receiver:{}};h.s.audio.broadcast(MAIN,0,h.receiver);assert.equal(h.outputs.length,0);}finally{h.s.audio.stop();}});
 
 test('an ongoing callout follows the main caller to a different party without restarting its input stream',()=>{const h=harness(MAIN);try{h.s.mainCaller.observe('channel2',true);h.s.audio.additionalBroadcast(7,EXTRA,h.receiver);const stream=h.streams.get(EXTRA),old=h.s.audio.mixers.get(h.s.relays[2]);old.push('extra:'+EXTRA,Buffer.alloc(3840,1));h.s.mainCaller.observe('channel3',true);h.s.audio.refreshTargets();assert.equal(h.streams.get(EXTRA),stream);assert.equal(stream.destroyed,false);assert.equal(old.sources.size,0);const next=h.s.audio.mixers.get(h.s.relays[3]);assert(next.sources.has('extra:'+EXTRA));assert.equal(next.sources.get('extra:'+EXTRA).queue.length,0);}finally{h.s.audio.stop();}});
+
+test('revoking a callout during speech drops its source and queued audio before processing more packets',()=>{
+ const h=harness(MAIN);
+ try{
+  h.s.mainCaller.observe('channel2',true);
+  h.s.audio.additionalBroadcast(7,EXTRA,h.receiver);
+  const stream=h.streams.get(EXTRA),mixer=h.s.audio.mixers.get(h.s.relays[2]);
+  mixer.push('extra:'+EXTRA,Buffer.alloc(3840,1));
+  h.s.additionalCallActive=()=>false;
+  stream.write(Buffer.alloc(10));
+  assert.equal(h.s.audio.stats.packets,0);
+  assert.equal(h.s.audio.streams.size,0);
+  assert.equal(mixer.sources.size,0);
+  assert(stream.destroyed);
+ }finally{h.s.audio.stop();}
+});
+
+test('a moved caller can only acquire priority from their current ready relay',()=>{
+ const h=harness(MAIN);
+ h.s.guild={client:{isReady:()=>true},voiceStates:{cache:new Map([[EXTRA,{channelId:'channel8'}]])}};
+ const stale=h.s.relays[7],current=h.s.relays[8];
+ assert.equal(prioritySourceIsCurrent(h.s,EXTRA,stale),false);
+ assert.equal(prioritySourceIsCurrent(h.s,EXTRA,current),true);
+ assert.equal(prioritySourceIsCurrent(h.s,EXTRA,undefined),false);
+ current.gatewayReconnecting=true;
+ assert.equal(prioritySourceIsCurrent(h.s,EXTRA,current),false);
+ current.gatewayReconnecting=false;
+ h.s.guild.voiceStates.cache.set(EXTRA,{channelId:null});
+ assert.equal(prioritySourceIsCurrent(h.s,EXTRA,current),false);
+});
+
+test('old speaking callbacks cannot replace a newer route when both relays remain connected',()=>{
+ const h=harness(MAIN);
+ h.s.guild={voiceStates:{cache:new Map([[EXTRA,{channelId:'channel8'}]])}};
+ try{
+  h.s.mainCaller.observe('channel2',true);
+  h.s.audio.additionalBroadcast(8,EXTRA,h.receiver);
+  const current=h.s.audio.streams.get('extra:'+EXTRA);
+  assert.equal(current.sourceId,'channel8');
+  h.s.audio.additionalBroadcast(7,EXTRA,h.receiver);
+  assert.equal(h.s.audio.streams.get('extra:'+EXTRA),current);
+  assert.equal(current.stream.destroyed,false);
+  h.s.audio.dropUserSource(EXTRA,'channel7');
+  assert.equal(h.s.audio.streams.get('extra:'+EXTRA),current);
+  h.s.audio.dropUserSource(EXTRA,'channel8');
+  assert.equal(h.s.audio.streams.size,0);
+ }finally{h.s.audio.stop();}
+});
+
+test('pausing transport can retain only a local optional playback mixer',()=>{
+ const h=harness(MAIN);
+ try{
+  h.s.mainCaller.observe('channel2',true);
+  const local=h.s.audio.mixer(h.s.relays[6]);
+  local.playOptional({nextFrame:()=>Buffer.alloc(3840)});
+  h.s.audio.additionalBroadcast(7,EXTRA,h.receiver);
+  assert.equal(h.s.audio.mixers.size,2);
+  h.s.audio.stop({preserveMusic:true});
+  assert.equal(h.s.audio.mixers.size,1);
+  assert.equal(h.s.audio.mixers.get(h.s.relays[6]),local);
+  assert.ok(local.optional);
+  assert.equal(h.s.audio.streams.size,0);
+ }finally{h.s.audio.stop();}
+});

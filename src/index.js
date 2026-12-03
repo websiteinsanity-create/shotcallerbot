@@ -12,7 +12,8 @@ const janitor=require("./janitor");
 const {canUse,canBridge}=require("./permissions");
 const {handleApi}=require("./api");
 const lastchannel=require("./lastchannel");
-const {activeSession,reserveStart,completeStart,stopSession}=require("./lifecycle");
+const {activeSession,reserveStart,completeStart,stopSession,restartSession,queuePartyRecovery}=require("./lifecycle");
+const {createMusicControl,readMusicConfig}=require("./optional-playback");
 
 if(!config.mainToken||!config.clientId) throw new Error("Set MAIN_BOT_TOKEN and CLIENT_ID in .env");
 
@@ -26,12 +27,22 @@ const client=new Client({intents:[
 ]});
 const sessions=new Map();
 const {Runtime}=require('./runtime');
-const runtime=new Runtime(sessions,client,config);
+const runtime=new Runtime(sessions,client,{...config,forwardRuntime:true});
+const musicConfigs=readMusicConfig(config.dataDir);
+const music=createMusicControl(sessions,musicConfigs,console.warn,{
+  dataDir:config.dataDir,enabled:config.musicEnabled,decoderPath:config.musicDecoderPath
+});
+sessions.music=music;
 
 const command=new SlashCommandBuilder()
   .setName("shotcaller").setDescription("Shotcaller control")
   .addSubcommand(s=>s.setName("start").setDescription("Start a Shotcaller session"))
+  .addSubcommand(s=>s.setName("restart").setDescription("Reconnect the active session while keeping its channels"))
   .addSubcommand(s=>s.setName("stop").setDescription("Stop the active Shotcaller session and clean up party channels"));
+if (config.musicEnabled && [...musicConfigs.values()].some(value=>value.waitingRoom)) {
+  command.addSubcommand(s=>s.setName("music-start").setDescription("Play the configured waiting-room clip"));
+  command.addSubcommand(s=>s.setName("music-stop").setDescription("Stop waiting-room playback"));
+}
 
 function stopChoices(s){return {content:'Stop this internal session:',ephemeral:true,components:[new ActionRowBuilder().addComponents(
   new ButtonBuilder().setCustomId('bridge-stop:keep:'+s.sessionId).setLabel('Keep Bridge Waiting').setStyle(ButtonStyle.Secondary),
@@ -44,19 +55,57 @@ async function register(){
 
 client.once("ready",async()=>{
   console.log(`Shotcaller ${require("../package.json").version} online as ${client.user.tag}; Node ${process.version}`);
-  await register();
+  await register().catch(()=>console.warn("[commands] Discord command registration failed."));
   await runtime.start();
   // Tidy up after any earlier run that stopped or restarted before it could clean its channels.
-  for(const guild of client.guilds.cache.values()) await janitor.sweep(guild,runtime.saved.sessions[guild.id]?.channels?.map(c=>c.id) || []).catch(e=>console.warn("[cleanup] startup sweep failed:",e.message));
+  for(const guild of client.guilds.cache.values()) {
+    // A quarantined (invalid) saved session cannot prove which channels it owns: leave that guild untouched.
+    if (runtime.quarantined(guild.id)) { console.warn(`[cleanup] ${guild.id}: saved session is quarantined; startup sweep skipped.`); continue; }
+    const saved = runtime.saved.sessions[guild.id];
+    const protectedIds=saved?.channels?.flatMap(channel=>channel ? [channel.id] : []) || [];
+    if (saved?.pendingPartyAdd?.channelId) protectedIds.push(saved.pendingPartyAdd.channelId);
+    await janitor.sweep(guild,protectedIds).catch(e=>console.warn("[cleanup] startup sweep failed:",e.message));
+  }
 });
 // After a session stops, occupied party channels are deleted the moment the last person leaves.
 client.on("voiceStateUpdate",(o,n)=>{ janitor.onVoiceUpdate(o,n).catch(e=>console.error("[cleanup]",e)); });
-client.on("channelDelete",ch=>janitor.forget(ch));
+if (config.musicEnabled) {
+  client.on("voiceStateUpdate",(o,n)=>{ Promise.resolve(music.onVoiceState(o,n)).catch(()=>console.warn("[music] Voice update failed.")); });
+  client.on("shardDisconnect",(_event,id)=>music.shardInterrupted(id));
+  client.on("shardReconnecting",id=>music.shardInterrupted(id));
+  client.on("shardResume",id=>music.shardReady(id));
+  client.on("shardReady",id=>music.shardReady(id));
+}
+client.on("channelDelete",ch=>{
+  if(ch.guild?.id)queuePartyRecovery(sessions,ch.guild.id,ch.id);
+  janitor.forget(ch);
+});
 
 client.on("interactionCreate",async i=>{
   try{
     if(i.isChatInputCommand()){
       const sub=i.options.getSubcommand();
+
+      if (sub === "music-start" || sub === "music-stop") {
+        if (!canUse(i.member)) return i.reply({ content: "You need Shotcaller permissions.", ephemeral: true });
+        await i.deferReply({ ephemeral: true });
+        const started = sub === "music-start";
+        const ok = await music.waiting(i.guildId, started);
+        return i.editReply({ content: ok ? (started ? "Waiting-room clip started." : "Waiting-room playback stopped.")
+          : "Waiting-room playback is unavailable in the current session." });
+      }
+
+      if (sub === "restart") {
+        if (!canUse(i.member)) return i.reply({ content: "You need Shotcaller permissions.", ephemeral: true });
+        const session = activeSession(sessions, i.guildId);
+        if (!session) return i.reply({ content: "No session is ready to restart.", ephemeral: true });
+        await i.deferReply({ ephemeral: true });
+        await restartSession(sessions, i.guildId, session.sessionId);
+        const current = activeSession(sessions, i.guildId);
+        return i.editReply({ content: current?.degraded
+          ? "The session's channels were kept. Some connections still need recovery."
+          : "Shotcaller restart completed. The session's channels were kept." });
+      }
 
       if(sub==="stop"){
         const s=sessions.get(i.guildId);
@@ -115,7 +164,7 @@ client.on("interactionCreate",async i=>{
     if(!canUse(i.member)) return i.reply({content:"No permission.",ephemeral:true}).catch(e=>console.error(e));
 
     if(i.isButton()){
-      if(i.customId==="mute"){s.muted=!s.muted;if(s.muted)s.audio.stop();}
+      if(i.customId==="mute"){s.muted=!s.muted;if(s.muted)s.audio?.stop();}
       if(i.customId==="dedicated") return i.reply({content:"Choose the dedicated caller(s):",components:[s.dedicatedMenu()],ephemeral:true}).catch(e=>console.error(e));
       if(i.customId==="additional_setup") return i.reply({content:`Optional: add up to ${MAX_ADDITIONAL_CALLERS} extra callers for this game, on top of everyone with the ${config.additionalCallerRoleName} role. (Choosing here replaces the extras list; pick none to clear it.)`,components:[s.additionalMenu()],ephemeral:true}).catch(e=>console.error(e));
       if(i.customId==="bridge"){
@@ -140,7 +189,8 @@ client.on("interactionCreate",async i=>{
     }
 
     if(i.isUserSelectMenu() && i.customId==="additional_select"){
-      s.additionalCallers=new Set(i.values);runtime.remember(s);
+      const previous=s.additionalCallers;s.additionalCallers=new Set(i.values);
+      try{runtime.remember(s);}catch(error){s.additionalCallers=previous;throw error;}
       const msg=s.additionalCallers.size?`Extra callers set to ${[...s.additionalCallers].map(id=>`<@${id}>`).join(", ")}.`:"Extra callers cleared.";
       await i.update({content:msg,components:[]}).catch(e=>console.error(e));
       await s.panelMessage?.edit(s.panel());
@@ -183,7 +233,7 @@ async function startSession(i,count,bridge){
   }
 }
 
-http.createServer((req,res)=>{
+const httpServer=http.createServer((req,res)=>{
   if(req.method==="GET" && (req.url==="/" || req.url==="/health")){
     res.writeHead(200,{"content-type":"text/plain"});
     return res.end("Shotcaller OK\n");
@@ -196,7 +246,9 @@ http.createServer((req,res)=>{
     if(!res.headersSent) res.writeHead(500);
     res.end();
   });
-}).listen(config.port,()=>console.log(`Health endpoint on :${config.port}${config.controlApiKey?" (control API enabled)":" (control API disabled - set CONTROL_API_KEY to enable)"}`));
+});
+const listening=()=>console.log(`Health endpoint on ${config.bindAddress || ''}:${config.port}${config.controlApiKey?" (control API enabled)":" (control API disabled - set CONTROL_API_KEY to enable)"}`);
+if(config.bindAddress)httpServer.listen(config.port,config.bindAddress,listening);else httpServer.listen(config.port,listening);
 
 for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>{runtime.shutdown().finally(()=>client.destroy()).finally(()=>process.exit(0));});
 client.login(config.mainToken);
