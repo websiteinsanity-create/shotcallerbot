@@ -8,7 +8,7 @@ function harness(options={}){
  const channel={id:CHANNEL,name:'Anchor',type:2,members:new Map()};
  const guild={id:GUILD,channels:{fetch:async()=>channel}};
  class Session {constructor(guild,selectedChannel,caller,count){this.count=count;this.channels=[channel];this.relays=[];this.dedicated=new Set();this.additionalCallers=new Set();this.destroyed=false;this.audioStopped=false;created.push(this);}async start(){this.started=true;}async destroy(){this.destroyed=true;this.audioStopped=true;}}
- const module={exports:{}},context={module,exports:module.exports,URL,Buffer,console,require:name=>name==='discord.js'?{ChannelType:{GuildVoice:2}}:name==='./operations'?require('../src/operations'):name==='./preflight'?{preflight:options.preflight || (async ({count,operation})=>({ok:true,count:Math.min(12,count),operationId:operation?.id}))}:name==='./presence'?require('../src/presence'):name==='./config'?config:name==='./session'?{Session}:name==='./lastchannel'?{get:()=>null,remember(){}}:name==='./lifecycle'?require('../src/lifecycle'):name==='./diagnostics'?{diagnosticsFor:()=>({schemaVersion:1})}:(()=>{throw Error(name)})()};
+ const module={exports:{}},context={module,exports:module.exports,URL,Buffer,console,require:name=>name==='node:crypto'?require('node:crypto'):name==='discord.js'?{ChannelType:{GuildVoice:2}}:name==='./operations'?require('../src/operations'):name==='./preflight'?{preflight:options.preflight || (async ({count,operation})=>({ok:true,count:Math.min(12,count),operationId:operation?.id}))}:name==='./presence'?require('../src/presence'):name==='./config'?config:name==='./session'?{Session}:name==='./lastchannel'?{get:()=>null,remember(){}}:name==='./lifecycle'?require('../src/lifecycle'):name==='./diagnostics'?{diagnosticsFor:()=>({schemaVersion:1})}:(()=>{throw Error(name)})()};
  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../src/api.js'),'utf8'),context);
  const client={guilds:{cache:new Map([[GUILD,guild]])}};
  function call(sub,body={}){const req=new EventEmitter();req.method='POST';req.url=`/api/guilds/${GUILD}/session/${sub}`;req.headers={authorization:'Bearer key'};let status,result;const res={writeHead:s=>status=s,end:data=>result=JSON.parse(data)};const done=module.exports.handleApi(req,res,sessions,client);queueMicrotask(()=>{req.emit('data',JSON.stringify(body));req.emit('end');});return done.then(()=>({status,body:result}));}
@@ -22,12 +22,13 @@ test('concurrent API starts accept one session and reject the other with 409',as
 test('stop shuts audio down before a slow panel update and holds reservation through teardown',async()=>{
  const h=harness(),old=new h.Session();let finish,editDone=false;
  old.destroy=async()=>{old.audioStopped=true;await new Promise(r=>finish=r);old.destroyed=true;};old.panelMessage={edit:()=>new Promise(()=>{})};h.sessions.set(GUILD,old);
- const stop=await h.call('stop');assert.equal(stop.status,200);assert.equal(stop.body.sessionState,'stopping');assert(old.audioStopped);assert.equal((await h.call('start',{count:1,channelId:CHANNEL})).status,409);
+ // Changed for audit SEC-4: stopping an existing session requires its sessionId.
+ const stop=await h.call('stop',{sessionId:lifecycle.idOf(old)});assert.equal(stop.status,200);assert.equal(stop.body.sessionState,'stopping');assert(old.audioStopped);assert.equal((await h.call('start',{count:1,channelId:CHANNEL})).status,409);
  finish();await flush();assert(!h.sessions.has(GUILD));assert.equal((await h.call('start',{count:1,channelId:CHANNEL})).status,200);
 });
 test('Discord and HTTP share the same start reservation',async()=>{
  const h=harness(),record=lifecycle.reserveStart(h.sessions,GUILD);assert.equal((await h.call('start',{count:1,channelId:CHANNEL})).status,409);
- lifecycle.stopSession(h.sessions,GUILD,record.sessionId);await assert.rejects(lifecycle.completeStart(h.sessions,GUILD,record,async()=>new h.Session()),/cancelled/);assert(!h.sessions.has(GUILD));
+ lifecycle.cancelStart(h.sessions,GUILD,record.startAttemptId);await assert.rejects(lifecycle.completeStart(h.sessions,GUILD,record,async()=>new h.Session()),/cancelled/);assert(!h.sessions.has(GUILD));
  await h.call('start',{count:1,channelId:CHANNEL});assert.throws(()=>lifecycle.reserveStart(h.sessions,GUILD),/active/);
 });
 test('stale session stop cannot stop a replacement, and failed cleanup remains retryable',async()=>{
@@ -46,11 +47,13 @@ test('actual Session startup cancellation cleans partial relays before any audio
   if(name==='./relay')return{Relay:class{async login(){await login;}async connect(){}destroy(){relayDestroyed=true;}}};
   if(name==='./audio')return{AudioRouter:class{constructor(){routers++;}}};
   if(name==='./speakingflags')return{watchSpeakingFlags(){}};
-  if(name==='./janitor')return{retire:async()=>{}};throw Error(name);
+  if(name==='./janitor')return{retire:async()=>{}};
+  if(name==='node:crypto')return require(name);
+  throw Error(name);
  }};
  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../src/session.js'),'utf8'),context);
  const channel={id:CHANNEL,name:'Anchor',send:async()=>{}},session=new module.exports.Session({id:GUILD,voiceAdapterCreator:{}},channel,null,1);session.loadCallers=async()=>{};session.calloutRow=()=>({});
- const sessions=new Map(),r=lifecycle.reserveStart(sessions,GUILD),starting=lifecycle.completeStart(sessions,GUILD,r,async()=>session);await flush();lifecycle.stopSession(sessions,GUILD,r.sessionId);release();await assert.rejects(starting,/cancelled/);
+ const sessions=new Map(),r=lifecycle.reserveStart(sessions,GUILD),starting=lifecycle.completeStart(sessions,GUILD,r,async()=>session);await flush();lifecycle.cancelStart(sessions,GUILD,r.startAttemptId);release();await assert.rejects(starting,/cancelled/);
  assert.equal(routers,0);assert(relayDestroyed);assert.equal(mainDestroyed,false);assert(!sessions.has(GUILD));
 });
 
@@ -87,11 +90,30 @@ test('pause and wait reject stale session identities and pause does not stop the
  assert.equal((await h.call('main-wait',{sessionId:'wrong',absenceId:'old'})).status,409);
 });
 
-test('stop during preflight cancels the reserved start before any session start side effect',async()=>{
+test('ordinary stop refuses preflight and an explicit cancel leaves no startup side effects',async()=>{
  let release;const h=harness({preflight:()=>new Promise(resolve=>release=resolve)});
  const starting=h.call('start',{count:2,channelId:CHANNEL,operationId:'cancel-preflight'});await flush();assert.equal(typeof release,'function');
- const stop=await h.call('stop');assert.equal(stop.body.sessionState,'stopping');release({ok:true,count:2});const result=await starting;
+ const stop=await h.call('stop');assert.equal(stop.status,409);
+ const attempt=h.sessions.get(GUILD).startAttemptId;
+ assert.equal(lifecycle.cancelStart(h.sessions,GUILD,attempt).sessionState,'stopping');
+ release({ok:true,count:2});const result=await starting;
  assert.equal(result.status,409);assert.equal(h.sessions.size,0);assert.equal(h.created[0].started,undefined);assert.equal(h.created[0].destroyed,true);
+});
+
+test('cancel targets an original attempt only and cannot end the active session or recovery',async()=>{
+ const sessions=new Map();
+ const first=lifecycle.reserveStart(sessions,GUILD);
+ assert.notEqual(first.startAttemptId,first.sessionId);
+ const session={async start(){},async destroy(){assert.fail('cancel must never end an active session');}};
+ await lifecycle.completeStart(sessions,GUILD,first,async()=>session);
+ assert.throws(()=>lifecycle.cancelStart(sessions,GUILD,first.startAttemptId),/no longer cancellable/);
+ assert.equal(sessions.get(GUILD),session);
+ const other='222222222222222222';
+ const recovered=lifecycle.reserveStart(sessions,other,{restore:{logicalSessionId:'logical'}});
+ assert.equal(recovered.startAttemptId,null);
+ assert.throws(()=>lifecycle.cancelStart(sessions,other,recovered.sessionId),/no longer cancellable/);
+ assert.throws(()=>lifecycle.stopSession(sessions,other,recovered.sessionId),/in progress/);
+ assert.equal(sessions.get(other),recovered);
 });
 test('a failed preflight releases the start reservation and does not construct a voice session',async()=>{
  const h=harness({preflight:async()=>{throw Object.assign(Error('Relay unavailable'),{status:502});}});
@@ -100,4 +122,42 @@ test('a failed preflight releases the start reservation and does not construct a
 test('preflight rejects a session change that happened while checks were in flight',async()=>{
  let release;const h=harness({preflight:()=>new Promise(resolve=>release=resolve)});
  const pending=h.call('preflight',{count:2,channelId:CHANNEL,operationId:'preflight-race'});await flush();h.sessions.set(GUILD,new h.Session());release({ok:true,count:2});const r=await pending;assert.equal(r.status,409);assert.equal(h.sessions.size,1);
+});
+
+test('restart and party closure serialize against competing lifecycle requests',async()=>{
+ let finish;
+ const session={sessionId:'session',logicalSessionId:'logical',paused:true,
+  restart:()=>new Promise(resolve=>{finish=resolve;}),
+  closeParty:async (id,dest)=>{assert.equal(id,'managed');assert.equal(dest,'destination');}
+ };
+ const sessions=new Map([[GUILD,session]]);
+ const restarting=lifecycle.restartSession(sessions,GUILD,'session');
+ assert.equal(sessions.get(GUILD).lifecycle,'restarting');
+ assert.throws(()=>lifecycle.stopSession(sessions,GUILD,'session'),/in progress/);
+ await assert.rejects(lifecycle.closeParty(sessions,GUILD,'session','managed','destination'),/operation/);
+ finish();
+ const result=await restarting;
+ assert.equal(result.sessionState,'paused');
+ assert.equal(result.sessionId,'session');
+ assert.equal(result.logicalSessionId,'logical');
+ assert.equal(sessions.get(GUILD),session);
+ await lifecycle.closeParty(sessions,GUILD,'session','managed','destination');
+ assert.equal(sessions.get(GUILD),session);
+});
+
+test('an explicit End holds its reservation and rejects an invalid destination before persisting cleanup',async()=>{
+ let rejectValidation;
+ const session={sessionId:'session',createdChannels:[{id:'managed'},{id:'other-managed'}],
+  validateEndOptions:()=>new Promise((_resolve,reject)=>{rejectValidation=reject;}),
+  destroy(){assert.fail('Rejected End must not destroy transport');}
+ };
+ const sessions=new Map([[GUILD,session]]);
+ sessions.runtime={beforeStop(){assert.fail('Rejected End must not persist cleanup');},stopped(){}};
+ const pending=lifecycle.endSession(sessions,GUILD,'session',undefined,{mode:'move',destinationId:'other-managed'});
+ assert.equal(sessions.get(GUILD).lifecycle,'validating-end');
+ assert.throws(()=>lifecycle.stopSession(sessions,GUILD,'session'),/in progress/);
+ rejectValidation(Error('The destination is owned by this session.'));
+ await assert.rejects(pending,/destination is owned/);
+ assert.equal(sessions.get(GUILD),session);
+ assert.throws(()=>lifecycle.stopSession(sessions,GUILD,'session',undefined,{mode:'move',destinationId:'other-managed'}),/outside/);
 });

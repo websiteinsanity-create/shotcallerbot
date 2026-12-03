@@ -3,13 +3,23 @@
 // It uses the same classifier the bot uses at startup (src/runtime-state.js), so the report matches what will happen.
 const fs = require('node:fs'), path = require('node:path');
 const { classify } = require('../src/runtime-state');
+const { forwardRuntimeFile } = require('../src/forward-runtime');
 const discordId = (value) => typeof value === 'string' && /^\d{15,25}$/.test(value);
 
-function checkUpgrade({ dataDir = './data', insanityGuildId = '', allianceGuildId = '' } = {}) {
-  const file = path.resolve(dataDir, 'runtime.json'), errors = [], warnings = [];
+function checkUpgrade({ dataDir = './data', insanityGuildId = '', allianceGuildId = '', requireForward = false } = {}) {
+  let file = path.resolve(dataDir, 'runtime.json');
+  const errors = [], warnings = [];
   if (!!insanityGuildId !== !!allianceGuildId || (insanityGuildId && (!discordId(insanityGuildId) || !discordId(allianceGuildId) || insanityGuildId === allianceGuildId)))
     errors.push('INSANITY_GUILD_ID and ALLIANCE_GUILD_ID must both be absent or contain two distinct Discord server IDs. The bot refuses to start otherwise.');
   if (!insanityGuildId && !allianceGuildId) warnings.push('Bridge is disabled because neither server ID is configured.');
+  if (requireForward) {
+    try {
+      file = forwardRuntimeFile(dataDir);
+    } catch {
+      errors.push('Forward runtime is unprepared or invalid. Verify the backup and run the offline migration procedure.');
+      return { ok: false, file, exists: fs.existsSync(file), format: 'forward-unavailable', errors, warnings };
+    }
+  }
   let raw;
   try { raw = fs.readFileSync(file, 'utf8'); }
   catch (error) {
@@ -32,7 +42,7 @@ if (require.main === module) {
   const env = {};
   try { for (const line of fs.readFileSync('.env', 'utf8').split(/\r?\n/)) { const m = /^\s*(DATA_DIR|INSANITY_GUILD_ID|ALLIANCE_GUILD_ID)\s*=\s*(.*?)\s*$/.exec(line); if (m) env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2'); } }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
-  const result = checkUpgrade({ dataDir: process.argv[2] || process.env.DATA_DIR || env.DATA_DIR || './data', insanityGuildId: process.env.INSANITY_GUILD_ID ?? env.INSANITY_GUILD_ID ?? '', allianceGuildId: process.env.ALLIANCE_GUILD_ID ?? env.ALLIANCE_GUILD_ID ?? '' });
+  const result = checkUpgrade({ dataDir: process.argv[2] || process.env.DATA_DIR || env.DATA_DIR || './data', insanityGuildId: process.env.INSANITY_GUILD_ID ?? env.INSANITY_GUILD_ID ?? '', allianceGuildId: process.env.ALLIANCE_GUILD_ID ?? env.ALLIANCE_GUILD_ID ?? '', requireForward: true });
   console.log(JSON.stringify(result, null, 2)); process.exitCode = result.ok ? 0 : 1;
 }
 module.exports = { checkUpgrade };

@@ -10,10 +10,12 @@
 // keep it secret, and let the panel's own login system decide who gets to click its buttons.
 const { ChannelType } = require("discord.js");
 const config = require("./config");
-const { Session } = require("./session");
+const sessionModule = require("./session");
+const { Session } = sessionModule;
+const MAX_ADDITIONAL_CALLERS = sessionModule.MAX_ADDITIONAL_CALLERS || 16;
 const lastchannel = require("./lastchannel");
 const { diagnosticsFor } = require("./diagnostics");
-const {idOf,reserveStart,completeStart,stopSession}=require("./lifecycle");
+const {idOf,reserveStart,completeStart,endSession,restartSession,closeParty,createParty,cancelStart,reconcilePartyAdd,resolvePendingPartyAdd,resolvePendingCreate}=require("./lifecycle");
 const {preflight}=require("./preflight");
 const {createOperation,operationId,recentOperations}=require("./operations");
 const newOperation=(guildId,id,sessionId)=>createOperation({id,guildId,sessionId,secrets:[config.mainToken,config.controlApiKey,...config.relayTokens]});
@@ -24,26 +26,123 @@ function send(res, status, body) {
   res.end(json);
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, limit = 1e6) {
   return new Promise((resolve, reject) => {
     let data = "";
     req.on("data", (chunk) => {
       data += chunk;
-      if (data.length > 1e6) { reject(new Error("Request body too large")); req.destroy(); }
+      if (data.length > limit) {
+        reject(Object.assign(Error("Request body too large."), { status: 413 }));
+        data = "";
+        req.removeAllListeners("data");
+        req.resume?.();
+      }
     });
     req.on("end", () => {
       if (!data) return resolve({});
-      try { resolve(JSON.parse(data)); } catch { reject(new Error("Body must be valid JSON")); }
+      try {
+        const body = JSON.parse(data);
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw Error();
+        resolve(body);
+      } catch { reject(Object.assign(Error("Body must be a JSON object."), { status: 400 })); }
     });
     req.on("error", reject);
   });
 }
 
+// AUD-2: music request bodies are read as bytes; anything larger than 64 KiB is parsed (and an upload's
+// base64 validated and decoded) in a worker thread so the 20 ms voice clock is never blocked.
+const OFF_THREAD_BYTES = 65536;
+const MAX_PRESENCE_CHANNELS = 50, MAX_PRESENCE_LOOKUPS = 25;
+function readRawBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let size = 0, done = false;
+    req.on("data", chunk => {
+      if (done) return;
+      const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      size += part.length;
+      if (size > limit) {
+        done = true; chunks.length = 0;
+        reject(Object.assign(Error("Request body too large."), { status: 413 }));
+        req.removeAllListeners("data"); req.resume?.(); return;
+      }
+      chunks.push(part);
+    });
+    req.on("end", () => {
+      if (done) return; done = true;
+      // Copy into a dedicated ArrayBuffer that can be transferred to the worker without another copy.
+      const raw = Buffer.from(new ArrayBuffer(size));
+      let offset = 0; for (const part of chunks) { part.copy(raw, offset); offset += part.length; }
+      resolve(raw);
+    });
+    req.on("error", reject);
+  });
+}
+let musicParsing = false;
+async function parseMusicBody(raw) {
+  if (!raw.length) return {};
+  if (raw.length <= OFF_THREAD_BYTES) {
+    try {
+      const body = JSON.parse(raw.toString("utf8"));
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw Error();
+      return body;
+    } catch { throw Object.assign(Error("Body must be a JSON object."), { status: 400 }); }
+  }
+  if (musicParsing) throw Object.assign(Error("Another music upload is being processed."), { status: 409 });
+  musicParsing = true;
+  const { Worker } = require("node:worker_threads");
+  const { UPLOAD_BYTES } = require("./music-library");
+  const buffer = raw.buffer.byteLength === raw.length && raw.byteOffset === 0 ? raw.buffer : Uint8Array.from(raw).buffer;
+  const worker = new Worker(require("node:path").join(__dirname, "music-upload-worker.js"),
+    { workerData: { buffer, length: raw.length }, transferList: [buffer], env: {}, resourceLimits: { maxOldGenerationSizeMb: 256 } });
+  try {
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Object.assign(Error("Upload processing exceeded its time budget."), { status: 400 })), 15000);
+      worker.once("message", message => { clearTimeout(timer); resolve(message); });
+      worker.once("error", () => { clearTimeout(timer); reject(Object.assign(Error("Upload processing failed."), { status: 400 })); });
+      worker.once("exit", code => { clearTimeout(timer); reject(Object.assign(Error("Upload processing failed."), { status: 400 })); });
+    });
+    if (result.error) throw Object.assign(Error(result.error.message), { status: result.error.status });
+    const body = result.body;
+    if (result.bytes) body[UPLOAD_BYTES] = Buffer.from(result.bytes.buffer, result.bytes.byteOffset, result.bytes.byteLength);
+    return body;
+  } finally {
+    musicParsing = false;
+    worker.terminate().catch(() => {});
+  }
+}
+
+// SEC-5: constant-time key comparison (hash both sides to equal length) and a per-address brake on
+// failed attempts: 20 failures within 60 s block that address (even with the right key) for 60 s.
+const AUTH_WINDOW_MS = 60000, AUTH_MAX_FAILURES = 20, AUTH_BLOCK_MS = 60000, AUTH_TRACKED = 1000;
+const authFailures = new Map();
+const keyDigest = value => require("node:crypto").createHash("sha256").update(String(value)).digest();
+function clientAddress(req) { return req.socket?.remoteAddress || req.connection?.remoteAddress || "unknown"; }
+function throttled(req, now = Date.now()) {
+  const entry = authFailures.get(clientAddress(req));
+  return !!entry && entry.blockedUntil > now;
+}
+function recordFailure(req, now = Date.now()) {
+  const address = clientAddress(req);
+  let entry = authFailures.get(address);
+  if (!entry || now - entry.windowStart > AUTH_WINDOW_MS) entry = { windowStart: now, count: 0, blockedUntil: 0 };
+  entry.count++;
+  if (entry.count >= AUTH_MAX_FAILURES) entry.blockedUntil = now + AUTH_BLOCK_MS;
+  authFailures.delete(address); authFailures.set(address, entry);
+  while (authFailures.size > AUTH_TRACKED) authFailures.delete(authFailures.keys().next().value);
+}
 function authorized(req) {
   if (!config.controlApiKey) return false; // no key configured = control API stays off entirely
+  if (throttled(req)) { req.authThrottled = true; return false; }
   const header = req.headers["authorization"] || "";
   const m = /^Bearer (.+)$/.exec(header);
-  return !!m && m[1] === config.controlApiKey;
+  const ok = !!m && require("node:crypto").timingSafeEqual(keyDigest(m[1]), keyDigest(config.controlApiKey));
+  if (!ok) recordFailure(req);
+  return ok;
+}
+function sendUnauthorized(req, res) {
+  if (req.authThrottled) { res.setHeader?.("Retry-After", String(AUTH_BLOCK_MS / 1000)); send(res, 429, { error: "Too many failed attempts." }); }
+  else send(res, 401, { error: "Unauthorized" });
 }
 
 // The session's control-panel-facing shape: plain JSON-safe data, no Discord.js objects. Kept separate
@@ -62,13 +161,36 @@ function authorized(req) {
 // a mic from one who's actually AFK with voice chat closed entirely. Kept alongside `connected`/
 // `connectedUserIds`, not replacing them, so anything reading just those is unaffected.
 const {readPresence,presenceOf}=require("./presence");
+function legacySessionState(state) {
+  // RC4 retries both values, but renders Cancel Start only for "starting".
+  return ["restarting", "recovering", "closing-party", "validating-end", "degraded", "cancelling-start"].includes(state) ? "stopping" : state;
+}
+
 function sessionStatus(s, client) {
-  if(s.lifecycle)return {active:false,sessionId:idOf(s),operationId:s.operationId || null,sessionState:s.lifecycle,operations:recentOperations(s.guild?.id || s.session?.guild?.id),diagnostics:{...diagnosticsFor(null,client,config.relayTokens.length,s.lifecycle==='starting'),sessionState:s.lifecycle}};
+  if (!s) return { active: false, sessionId: null, sessionState: "inactive" };
+  if (s.lifecycle || s.degraded) {
+    // RC4 treats inactive states other than starting/stopping as a terminal event.
+    const lifecycleState = s.lifecycle || "degraded";
+    const sessionState = legacySessionState(lifecycleState);
+    return {
+      active: false, sessionId: s.startAttemptId || idOf(s), logicalSessionId: s.logicalSessionId || null,
+      startAttemptId: s.startAttemptId || null,
+      operationId: s.operationId || null, sessionState, lifecycleState,
+      connectionIssue: !!s.degraded,
+      operations: recentOperations(s.guild?.id || s.session?.guild?.id),
+      diagnostics: { ...diagnosticsFor(null, client, config.relayTokens.length, sessionState === "starting"), sessionState }
+    };
+  }
   const names = (set) => [...set];
   return {
     active: true,
-    sessionId:idOf(s),operationId:s.operationId || null,sessionState:"active",connectionIssue:s.relays.some(r=>r.connection?.state.status!=="ready" || r.client?.isReady?.()===false),operations:recentOperations(s.guild?.id),
+    sessionId:idOf(s),logicalSessionId:s.logicalSessionId || null,operationId:s.operationId || null,sessionState:"active",lifecycleState:s.paused?"paused":"active",connectionIssue:s.relays.some(r=>r.connection?.state.status!=="ready" || r.client?.isReady?.()===false),operations:recentOperations(s.guild?.id),
     diagnostics: diagnosticsFor(s, client || s.guild?.client, config.relayTokens.length),
+    partyOperation: s.partyOperation?.kind || null,
+    pendingCreate: s.pendingCreate ?? null,
+    pendingPartyRecoveries: s.pendingPartyRecoveries?.size || 0,
+    pendingPartyAdd: s.pendingPartyAdd || null,
+    pendingPartyClose: s.pendingPartyClose || null,
     muted: s.muted,paused:!!s.paused,mainCaller:s.mainCaller?.snapshot() || null,audioTelemetry:s.audio?{...s.audio.stats,lastPrioritySignal:s.lastPrioritySignal || null}:null,
     dedicated: names(s.dedicated),
     additionalCallers: names(s.additionalCallers),
@@ -86,7 +208,7 @@ async function handleApi(req, res, sessions, client) {
 
   const chans = /^\/api\/guilds\/(\d{15,25})\/voice-channels\/?$/.exec(url.pathname);
   if (chans) {
-    if (!authorized(req)) { send(res, 401, { error: "Unauthorized" }); return true; }
+    if (!authorized(req)) { sendUnauthorized(req, res); return true; }
     if (req.method !== "GET") { send(res, 404, { error: "Not found" }); return true; }
     const guild = client.guilds.cache.get(chans[1]);
     if (!guild) { send(res, 404, { error: "This bot is not in that server." }); return true; }
@@ -106,20 +228,51 @@ async function handleApi(req, res, sessions, client) {
   // pick in Guild Hall's list shouldn't stop every other channel from reporting.
   const vp = /^\/api\/guilds\/(\d{15,25})\/voice-presence\/?$/.exec(url.pathname);
   if (vp) {
-    if (!authorized(req)) { send(res, 401, { error: "Unauthorized" }); return true; }
+    if (!authorized(req)) { sendUnauthorized(req, res); return true; }
     if (req.method !== "GET") { send(res, 404, { error: "Not found" }); return true; }
     const guild = client.guilds.cache.get(vp[1]);
     if (!guild) { send(res, 404, { error: "This bot is not in that server." }); return true; }
     if(client.isReady?.()===false){send(res,503,{error:"Discord gateway is not ready; voice presence is unknown."});return true;}
-    const ids = (url.searchParams.get("channels") || "").split(",").map((s) => s.trim()).filter(Boolean);
-    const channels = await readPresence(guild,ids,{voiceType:ChannelType.GuildVoice});
+    const ids = [...new Set((url.searchParams.get("channels") || "").split(",").map((s) => s.trim()).filter(Boolean))];
+    // SEC-3: bounded per request. 50 covers 12 session parties plus GuildHub's configured extra channels;
+    // at most 25 uncached channels are looked up over REST, the rest report found:false.
+    if (ids.length > MAX_PRESENCE_CHANNELS) { send(res, 400, { error: `Request at most ${MAX_PRESENCE_CHANNELS} voice channels.` }); return true; }
+    const channels = await readPresence(guild,ids,{voiceType:ChannelType.GuildVoice,maxLookups:MAX_PRESENCE_LOOKUPS});
     send(res, 200, { channels });
+    return true;
+  }
+
+  // Exposed only by a contract test harness. Startup intentionally supplies no producer.
+  const attendance = /^\/api\/guilds\/(\d{15,25})\/attendance-snapshot\/?$/.exec(url.pathname);
+  if (attendance) {
+    if (!authorized(req)) { sendUnauthorized(req, res); return true; }
+    if (req.method !== "GET" || !sessions.attendancePreview) {
+      send(res, 404, { error: "Not found" }); return true;
+    }
+    const guild = client.guilds.cache.get(attendance[1]);
+    if (!guild) { send(res, 404, { error: "Guild unavailable" }); return true; }
+    try {
+      const {parseChannels}=require("./attendance-snapshot");
+      const ids = parseChannels(url.searchParams.get("channels"));
+      const session = sessions.get(guild.id);
+      if (!session && sessions.runtime?.pendingStatus?.(guild.id)) {
+        res.setHeader("Retry-After", "2");
+        send(res, 503, { error: "Session recovery is in progress." }); return true;
+      }
+      const result = sessions.attendancePreview.read(guild, session, ids);
+      if (result.retryAfter) res.setHeader("Retry-After", String(result.retryAfter));
+      send(res, result.status, result.observation ?? {
+        error: result.status === 409 ? "The complete channel set exceeds the observation bound." : "Voice continuity unavailable."
+      });
+    } catch (error) {
+      send(res, error.status || 500, { error: error.status === 400 ? error.message : "Observation unavailable." });
+    }
     return true;
   }
 
   const callers=/^\/api\/guilds\/(\d{15,25})\/callers\/?$/.exec(url.pathname);
   if(callers){
-    if(!authorized(req)){send(res,401,{error:'Unauthorized'});return true;}
+    if(!authorized(req)){sendUnauthorized(req,res);return true;}
     if(req.method!=='GET'){send(res,404,{error:'Not found'});return true;}
     const guild=client.guilds.cache.get(callers[1]);if(!guild){send(res,404,{error:'Guild unavailable'});return true;}
     try{await guild.members.fetch();const allowed=[config.shotcallerRoleName,config.additionalCallerRoleName,config.officerRoleName,config.leaderRoleName].map(n=>n.toLowerCase());
@@ -129,7 +282,7 @@ async function handleApi(req, res, sessions, client) {
   const m = /^\/api\/guilds\/(\d{15,25})\/session(\/[a-z-]+)?\/?$/.exec(url.pathname);
   if (!m) return false;
 
-  if (!authorized(req)) { send(res, 401, { error: "Unauthorized" }); return true; }
+  if (!authorized(req)) { sendUnauthorized(req, res); return true; }
 
   const guildId = m[1];
   const sub = m[2] || "";
@@ -138,12 +291,50 @@ async function handleApi(req, res, sessions, client) {
   try {
     const bridge=sessions.runtime?.bridge;
     const admin=req.headers['x-shotcaller-admin']==='true' && guildId===config.insanityGuildId;
+    if (sub === "/music" && ["GET", "POST"].includes(req.method)) {
+      if (!sessions.music?.command || config.musicEnabled !== true) {
+        send(res, 404, { error: "Music controls are unavailable." }); return true;
+      }
+      // SEC-6: only guilds this bot is in have a music library; unknown IDs never create storage. The admin
+      // header is GuildHub's per-guild administrator approval (D10: each guild manages its own local music).
+      if (!client?.guilds?.cache?.has?.(guildId)) { send(res, 404, { error: "This bot is not in that server." }); return true; }
+      const guildAdmin = req.headers["x-shotcaller-admin"] === "true";
+      if (req.method === "GET") {
+        send(res, 200, await sessions.music.command(guildId, "state")); return true;
+      }
+      const actions = new Set(["upload", "delete", "playlist-save", "playlist-delete", "enqueue", "play", "pause", "stop", "skip", "shuffle", "repeat", "settings"]);
+      const administrative = new Set(["upload", "delete", "playlist-save", "playlist-delete", "settings"]);
+      const body = await parseMusicBody(await readRawBody(req, guildAdmin ? 16_000_000 : 16_000));
+      if (!actions.has(body.action)) { send(res, 400, { error: "Unknown music action." }); return true; }
+      if (administrative.has(body.action) && !guildAdmin) {
+        send(res, 403, { error: "GuildHub administrator approval is required for this action." }); return true;
+      }
+      try {
+        send(res, 200, await sessions.music.command(guildId, body.action, body));
+      } catch (error) {
+        send(res, error.status || 400, { error: error.status ? error.message : "Music action unavailable." });
+      }
+      return true;
+    }
     if(sub==='/bridge' && req.method==='POST'){
       if(!bridge?.belongs(guildId))throw Object.assign(Error('Configure INSANITY_GUILD_ID and ALLIANCE_GUILD_ID.'),{status:409});
       const body=await readJsonBody(req);send(res,200,bridge.configure(guildId,body.action,body,admin));return true;
     }
     if (sub === "" && req.method === "GET") {
-      send(res, 200, s ? {...sessionStatus(s, client),bridge:sessions.runtime?.snapshot(guildId,admin)} : { bridge:sessions.runtime?.snapshot(guildId,admin), active: false, sessionId:null,sessionState:"inactive",operations:recentOperations(guildId),lastVoiceChannel: lastchannel.get(guildId), diagnostics: diagnosticsFor(null, client, config.relayTokens.length, sessions.has(guildId)) });
+      const pending = !s && sessions.runtime?.pendingStatus?.(guildId);
+      const status = s ? sessionStatus(s, client) : {
+        active: false, sessionId: null, logicalSessionId: pending?.logicalSessionId || null,
+        sessionState: pending ? legacySessionState(pending.sessionState) : "inactive",
+        lifecycleState: pending?.sessionState || "inactive",
+        pendingCreate: pending?.pendingCreate ?? null,
+        pendingPartyAdd: pending?.pendingPartyAdd || null,
+        pendingPartyClose: pending?.pendingPartyClose || null,
+        ...(pending?.quarantined ? { quarantined: true } : {}),
+        operations: recentOperations(guildId), lastVoiceChannel: lastchannel.get(guildId),
+        diagnostics: diagnosticsFor(null, client, config.relayTokens.length, !!pending)
+      };
+      send(res, 200, { ...status, bridge: sessions.runtime?.snapshot(guildId, admin),
+        partyDestinationDefaultId: config.partyCloseDestinations?.get(guildId) || null });
       return true;
     }
 
@@ -194,20 +385,115 @@ async function handleApi(req, res, sessions, client) {
       return true;
     }
 
+    if (sub === "/cancel-start" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      send(res, 200, await cancelStart(sessions, guildId, body.startAttemptId));
+      return true;
+    }
     if (!s && sub !== "/stop") { send(res, 409, { error: "No active Shotcaller session for this guild." }); return true; }
-    if(s?.lifecycle && sub!=="/stop"){send(res,409,{error:"Session is starting or stopping."});return true;}
+    if(s?.lifecycle && sub!=="/stop"){send(res,409,{error:"Session is transitioning."});return true;}
 
     if (sub === "/stop" && req.method === "POST") {
       const body=await readJsonBody(req);
-      if(!s && sessions.has(guildId)){const e=Error('This session changed. Refresh before stopping it.');e.status=409;throw e;}
-      send(res,200,stopSession(sessions,guildId,body.sessionId || idOf(s),body.bridgeChoice)); 
+      if (sessions.get(guildId) !== s) throw Object.assign(Error("Session changed. Refresh before stopping it."), { status: 409 });
+      let endOptions;
+      if (body.mode !== undefined) {
+        if (!["move", "disconnect"].includes(body.mode) ||
+            (body.mode === "move" && !/^\d{15,25}$/.test(String(body.destinationId || "")))) {
+          send(res, 400, { error: "Choose disconnect or provide a destination voice channel for move." });
+          return true;
+        }
+        endOptions = { mode: body.mode, destinationId: body.mode === "move" ? String(body.destinationId) : undefined };
+      }
+      if (!s && sessions.runtime?.pendingStatus?.(guildId)) {
+        if (typeof sessions.runtime.endPersisted !== "function") {
+          throw Object.assign(Error("Persisted session recovery or cleanup is still pending."), { status: 409 });
+        }
+        send(res, 200, sessions.runtime.endPersisted(guildId, {
+          endOptions: endOptions && (endOptions.mode === "move" ? endOptions : { mode: "disconnect" }),
+          logicalSessionId: typeof body.logicalSessionId === "string" ? body.logicalSessionId : undefined
+        }));
+        return true;
+      }
+      if (["starting", "cancelling-start"].includes(s?.lifecycle) && s.startAttemptId && body.sessionId === s.startAttemptId) {
+        send(res, 200, await cancelStart(sessions, guildId, body.sessionId));
+        return true;
+      }
+      if (s?.lifecycle && !["stop-failed", "stopping"].includes(s.lifecycle)) {
+        throw Object.assign(Error("Wait for the current transition before ending the session."), { status: 409 });
+      }
+      // SEC-4: a session can only be ended by its binding. GuildHub (RC4 and current) always sends the
+      // sessionId that GET /session reported, and this bot reports one for every existing session.
+      if (s && (typeof body.sessionId !== "string" || !body.sessionId)) {
+        send(res, 400, { error: "sessionId is required. Refresh the session before stopping it." }); return true;
+      }
+      if (body.sessionId && body.sessionId !== idOf(s)) {
+        throw Object.assign(Error("Session changed. Refresh before stopping it."), { status: 409 });
+      }
+      send(res,200,await endSession(sessions,guildId,s ? body.sessionId : undefined,body.bridgeChoice,endOptions));
+      return true;
+    }
+
+    if (["/restart", "/add-party", "/close-party", "/reconcile-party-add", "/resolve-party-add", "/resolve-pending-create"].includes(sub) && req.method === "POST") {
+      const body = await readJsonBody(req);
+      if (sessions.get(guildId) !== s || body.sessionId !== idOf(s)) {
+        send(res, 409, { error: "Session changed. Refresh and try again." });
+        return true;
+      }
+      if (sub === "/restart") {
+        await restartSession(sessions, guildId, body.sessionId);
+        send(res, 200, sessionStatus(sessions.get(guildId), client));
+        return true;
+      }
+      if (sub === "/add-party") {
+        const { party } = await createParty(sessions, guildId, body.sessionId);
+        send(res, 200, { ...sessionStatus(s, client), party });
+        return true;
+      }
+      if (sub === "/resolve-party-add" || sub === "/resolve-pending-create") {
+        if (body.confirmAbsent !== undefined && typeof body.confirmAbsent !== "boolean") {
+          send(res, 400, { error: "confirmAbsent must be a boolean." }); return true;
+        }
+        const resolve = sub === "/resolve-party-add" ? resolvePendingPartyAdd : resolvePendingCreate;
+        const { party } = await resolve(sessions, guildId, body.sessionId, { confirmAbsent: body.confirmAbsent === true });
+        send(res, 200, { ...sessionStatus(sessions.get(guildId), client), party });
+        return true;
+      }
+      const channelId = String(body.channelId || "");
+      if (sub === "/reconcile-party-add") {
+        if (!/^\d{15,25}$/.test(channelId)) {
+          send(res, 400, { error: "Provide the Discord ID of the channel created by this operation." }); return true;
+        }
+        const { party } = await reconcilePartyAdd(sessions, guildId, body.sessionId, channelId);
+        send(res, 200, { ...sessionStatus(s, client), party });
+        return true;
+      }
+      const destinationId = String(body.destinationId || "");
+      const mode = body.mode === undefined && body.destinationId ? "move" : body.mode;
+      if (!/^\d{15,25}$/.test(channelId) || !["move", "disconnect"].includes(mode) ||
+          (mode === "move" && !/^\d{15,25}$/.test(destinationId))) {
+        send(res, 400, { error: "Choose a managed party and either disconnect or specify a voice destination." });
+        return true;
+      }
+      send(res, 200, await closeParty(sessions, guildId, body.sessionId, channelId,
+        mode === "move" ? { mode, destinationId } : { mode }));
       return true;
     }
 
     if ((sub === "/pause" || sub === "/main-wait") && req.method === "POST") {
       const body=await readJsonBody(req);
       if(sessions.get(guildId)!==s || s.lifecycle || body.sessionId!==idOf(s)){send(res,409,{error:"Session changed. Refresh and try again."});return true;}
-      if(sub==="/pause") {if(typeof body.paused!=="boolean"){send(res,400,{error:"paused must be a boolean."});return true;}s.setPaused(body.paused);}
+      if(sub==="/pause") {
+        if(typeof body.paused!=="boolean"){send(res,400,{error:"paused must be a boolean."});return true;}
+        if (s.partyOperation) throw Object.assign(Error("Wait for the current party operation."), { status: 409 });
+        const changed = !!s.paused !== body.paused;
+        s.setPaused(body.paused);
+        if (changed) {
+          Promise.resolve().then(() => body.paused
+            ? sessions.music?.sessionPaused(s) : sessions.music?.sessionResumed(s))
+            .catch(() => console.warn("[music] Session transition audio update failed."));
+        }
+      }
       else s.mainCaller.wait(body.absenceId);
       send(res,200,sessionStatus(s,client));return true;
     }
@@ -215,10 +501,17 @@ async function handleApi(req, res, sessions, client) {
     if (sub === "/mute" && req.method === "POST") {
       const body = await readJsonBody(req);
       if(sessions.get(guildId)!==s || s.lifecycle){const e=Error('Session changed during this request.');e.status=409;throw e;}
+      // SEC-4: bound to the current session like every other mutation.
+      if (typeof body.sessionId !== "string" || !body.sessionId) { send(res, 400, { error: "sessionId is required. Refresh the session and try again." }); return true; }
+      if (body.sessionId !== idOf(s)) { send(res, 409, { error: "Session changed. Refresh and try again." }); return true; }
+      // SES-5: persist first (rolled back on failure); a degraded session has no audio router.
+      const previous = s.muted;
       s.muted = typeof body.muted === "boolean" ? body.muted : !s.muted;
-      if (s.muted) s.audio.stop();
-      sessions.runtime?.remember(s);sessions.runtime?.bridge?.reconcile();if(!s.muted)s.resumeSpeaking();
-      await s.panelMessage?.edit(s.panel()).catch(() => {});
+      try { sessions.runtime?.remember(s); }
+      catch { s.muted = previous; throw Object.assign(Error("The mute state could not be saved."), { status: 500 }); }
+      if (s.muted) s.audio?.stop();
+      sessions.runtime?.bridge?.reconcile();if(!s.muted)s.resumeSpeaking?.();
+      await s.panelMessage?.edit?.(s.panel()).catch(() => {});
       send(res, 200, { muted: s.muted });
       return true;
     }
@@ -232,8 +525,8 @@ async function handleApi(req, res, sessions, client) {
       if(body.sessionId && body.sessionId!==idOf(s)){send(res,409,{error:"Session changed."});return true;}
       if(body.absenceId && (body.absenceId!==s.mainCaller?.snapshot().absenceId || !s.mainCaller?.snapshot().showReplacement)){send(res,409,{error:"Main caller availability changed."});return true;}
       s.setDedicated(ids);
-      s.audio.stopBroadcast(); // same as the dedicated_select menu handler: cut any in-flight broadcast, the new set takes over from the next speech
-      await s.panelMessage?.edit(s.panel()).catch(() => {});
+      s.audio?.stopBroadcast(); // same as the dedicated_select menu handler: cut any in-flight broadcast, the new set takes over from the next speech
+      await s.panelMessage?.edit?.(s.panel()).catch(() => {});
       send(res, 200, { dedicated: [...s.dedicated] });
       return true;
     }
@@ -241,9 +534,18 @@ async function handleApi(req, res, sessions, client) {
     if (sub === "/additional-callers" && req.method === "POST") {
       const body = await readJsonBody(req);
       if(sessions.get(guildId)!==s || s.lifecycle){const e=Error('Session changed during this request.');e.status=409;throw e;}
-      if (!Array.isArray(body.userIds)) { send(res, 400, { error: "userIds must be an array of Discord user ids." }); return true; }
-      s.additionalCallers = new Set(body.userIds.map(String));sessions.runtime?.remember(s);
-      await s.panelMessage?.edit(s.panel()).catch(() => {});
+      if (typeof body.sessionId !== "string" || !body.sessionId) { send(res, 400, { error: "sessionId is required. Refresh the session and try again." }); return true; }
+      if (body.sessionId !== idOf(s)) { send(res, 409, { error: "Session changed. Refresh and try again." }); return true; }
+      if (!Array.isArray(body.userIds) || body.userIds.some(id => typeof id !== "string" || !/^\d{15,25}$/.test(id))) {
+        send(res, 400, { error: "userIds must be an array of Discord user ids." }); return true;
+      }
+      const ids = [...new Set(body.userIds)];
+      if (ids.length > MAX_ADDITIONAL_CALLERS) { send(res, 400, { error: `Choose at most ${MAX_ADDITIONAL_CALLERS} extra callers.` }); return true; }
+      const previous = s.additionalCallers;
+      s.additionalCallers = new Set(ids);
+      try { sessions.runtime?.remember(s); }
+      catch (error) { s.additionalCallers = previous; throw Object.assign(Error("The extra callers could not be saved."), { status: 500 }); }
+      await s.panelMessage?.edit?.(s.panel()).catch(() => {});
       send(res, 200, { additionalCallers: [...s.additionalCallers] });
       return true;
     }
@@ -258,4 +560,4 @@ async function handleApi(req, res, sessions, client) {
   }
 }
 
-module.exports = { handleApi };
+module.exports = { handleApi, parseMusicBody };

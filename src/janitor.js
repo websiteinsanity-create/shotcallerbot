@@ -1,110 +1,216 @@
-// Cleans up the party channels the bot creates.
-//
-// - When a session stops, a channel with nobody in it is deleted straight away. One that still has people in it
-//   is NOT touched (nobody gets kicked) — it's remembered, and deleted the moment the last person leaves.
-// - On startup, and before each new session, any "Party N" channel left in the Shotcaller category by an earlier
-//   run (e.g. the bot was restarted mid-session, so its in-memory list was lost) gets the same treatment.
-// - Failures are logged, never swallowed, so a permissions problem is visible instead of silently leaving channels.
+'use strict';
 
-const fs = require("fs");
-const path = require("path");
-const { ChannelType } = require("discord.js");
-const config = require("./config");
+const fs=require('fs');
+const path=require('path');
+const {ChannelType,PermissionFlagsBits}=require('discord.js');
+const config=require('./config');
 
-const watched = new Map();   // channelId -> channel, waiting for the last person to leave
-const warned = new Set();    // channelIds we've already logged a failure for (don't spam the log)
+const watched=new Map();
+const deleting=new Map();
+const registryFile=()=>path.join(config.dataDir,'party-channels.json');
+const guildId=channel=>channel.guildId || channel.guild?.id;
+const unknownChannel=error=>Number(error?.code)===10003;
+const httpError=(message,status=409)=>Object.assign(Error(message),{status});
 
-// The ids of channels this bot created, kept in a small file so they can still be found after a restart.
-// Only channels listed here (or legacy ones inside the old Shotcaller category) are ever deleted — never
-// something that merely happens to be called "Party 2".
-let registryWarned = false;
-const registryFile = () => path.join(config.dataDir, "party-channels.json");
-function loadRegistry() { try { return JSON.parse(fs.readFileSync(registryFile(), "utf8")); } catch { return {}; } }
-function saveRegistry(reg) {
-  try { fs.mkdirSync(config.dataDir, { recursive: true }); fs.writeFileSync(registryFile(), JSON.stringify(reg)); }
-  catch (e) {
-    if (!registryWarned) { registryWarned = true; console.warn(`[cleanup] couldn't save the channel list (${e.message}) — channels left behind by a restart won't be found`); }
-  }
-}
-function track(ch) {
-  const gid = ch.guildId || (ch.guild && ch.guild.id) || "unknown";
-  const reg = loadRegistry();
-  reg[gid] = [...new Set([...(reg[gid] || []), ch.id])];
-  saveRegistry(reg);
-}
-function untrack(channelId) {
-  const reg = loadRegistry(); let changed = false;
-  for (const gid of Object.keys(reg)) {
-    const kept = reg[gid].filter((id) => id !== channelId);
-    if (kept.length !== reg[gid].length) { changed = true; reg[gid] = kept; }
-    if (!reg[gid].length) delete reg[gid];
-  }
-  if (changed) saveRegistry(reg);
+// SES-9: a truncated or otherwise unreadable registry must not block Add, cleanup and the startup sweep
+// forever. Its bytes are preserved under a new name and an empty registry is used (loud log entry).
+function loadRegistry(){
+ let raw;
+ try{raw=fs.readFileSync(registryFile(),'utf8');}
+ catch(error){if(error.code==='ENOENT')return {};throw error;}
+ try{
+  const value=JSON.parse(raw);
+  if(value && typeof value==='object' && !Array.isArray(value))return value;
+ }catch{}
+ const stamp=new Date().toISOString().replace(/[:.]/g,'-');
+ let quarantine=`${registryFile()}.corrupt-${stamp}`,n=1;
+ while(fs.existsSync(quarantine))quarantine=`${registryFile()}.corrupt-${stamp}-${n++}`;
+ fs.renameSync(registryFile(),quarantine);
+ console.error(`[cleanup] party-channels.json was unreadable and was preserved as ${path.basename(quarantine)}; previously retired channels must be checked by hand.`);
+ return {};
 }
 
-const humans = (ch) => (ch.members ? [...ch.members.values()].filter((m) => !m.user?.bot).length : 0);
-
-async function tryDelete(ch, reason) {
-  try {
-    await ch.delete(reason);
-    watched.delete(ch.id); warned.delete(ch.id); untrack(ch.id);
-    return true;
-  } catch (e) {
-    if (e.code === 10003) { watched.delete(ch.id); warned.delete(ch.id); untrack(ch.id); return true; } // already gone
-    if (!warned.has(ch.id)) {
-      warned.add(ch.id);
-      console.warn(`[cleanup] could not delete "${ch.name}": ${e.message} — will keep retrying whenever it changes`);
-    }
-    return false;
-  }
+function registryFor(registry,id){
+ const value=registry[id];
+ if(Array.isArray(value))return Object.fromEntries(value.map(channelId=>[channelId,{retired:false}]));
+ return value || {};
 }
 
-// Delete now if empty, otherwise keep watching it.
-async function retire(ch) {
-  const fresh = await ch.fetch().catch(() => ch);
-  if (humans(fresh) === 0 && (await tryDelete(fresh, "Shotcaller session ended"))) return;
-  watched.set(fresh.id, fresh);
-  if (humans(fresh) > 0) console.log(`[cleanup] "${fresh.name}" still has people in it — it will be deleted when it empties`);
+// SES-9: atomic, fsynced write with a unique temp name (same discipline as runtime-state writeAtomic,
+// implemented with fs/path only so this module keeps its minimal dependencies).
+let tempCounter=0;
+function writeAtomic(file,value){
+ fs.mkdirSync(path.dirname(file),{recursive:true});
+ const temp=`${file}.${Date.now()}-${++tempCounter}-${Math.random().toString(36).slice(2)}.tmp`;
+ const handle=fs.openSync(temp,'wx',0o600);
+ try{
+  try{fs.writeFileSync(handle,JSON.stringify(value));fs.fsyncSync(handle);}
+  finally{fs.closeSync(handle);}
+  fs.renameSync(temp,file);
+  try{const dir=fs.openSync(path.dirname(file),'r');try{fs.fsyncSync(dir);}finally{fs.closeSync(dir);}}catch{}
+ }finally{
+  try{fs.rmSync(temp,{force:true});}catch{}
+ }
+}
+function saveRegistry(registry){
+ writeAtomic(registryFile(),registry);
 }
 
-// Wired to Discord's voiceStateUpdate: someone joined, left or moved.
-async function onVoiceUpdate(oldState, newState) {
-  for (const id of new Set([oldState && oldState.channelId, newState && newState.channelId])) {
-    if (!id || !watched.has(id)) continue;
-    const ch = watched.get(id);
-    if (humans(ch) === 0) await tryDelete(ch, "Shotcaller party channel emptied");
-  }
+function track(channel,logicalSessionId,retired=false){
+ const id=guildId(channel);
+ if(!id)throw Error('Cannot register a party without its Discord server.');
+ const registry=loadRegistry(),channels=registryFor(registry,id);
+ channels[channel.id]={logicalSessionId,retired};
+ registry[id]=channels;
+ saveRegistry(registry);
 }
 
-// A channel was deleted by someone (or by us): stop tracking it.
-function forget(ch) { watched.delete(ch.id); warned.delete(ch.id); untrack(ch.id); }
-
-// Find channels an earlier run left behind: everything on the bot's own list, plus (from before that list
-// existed) "Party N" voice channels inside the old Shotcaller category.
-async function sweep(guild,exclude=[]) {
-  const found = new Map();
-  for (const id of loadRegistry()[guild.id] || []) {
-    const ch = guild.channels.cache.get(id);
-    if (ch) found.set(id, ch); else untrack(id); // already gone
-  }
-  const cat = guild.channels.cache.find((c) => c.type === ChannelType.GuildCategory && c.name === config.partyCategoryName);
-  if (cat) {
-    for (const c of guild.channels.cache.values()) {
-      if (c.parentId === cat.id && c.type === ChannelType.GuildVoice && /^Party \d+$/.test(c.name)) found.set(c.id, c);
-    }
-  }
-  if (found.size) console.log(`[cleanup] found ${found.size} leftover party channel(s) from an earlier session`);
-  for (const c of found.values()) if(!exclude.includes(c.id))await retire(c);
-
-  // The bot no longer uses its own category in "inplace" mode, so tidy an empty one away.
-  if (cat && config.partyPlacement === "inplace") {
-    const kids = [...guild.channels.cache.values()].filter((c) => c.parentId === cat.id);
-    if (!kids.length) {
-      try { await cat.delete("Shotcaller no longer uses its own category"); console.log(`[cleanup] removed the empty "${cat.name}" category`); }
-      catch (e) { console.warn(`[cleanup] couldn't remove the empty "${cat.name}" category: ${e.message}`); }
-    }
-  }
-  return found.size;
+function forget(channel){
+ watched.delete(channel.id);
+ const registry=loadRegistry(),id=guildId(channel);
+ const channels=registryFor(registry,id);
+ if(!Object.hasOwn(channels,channel.id))return;
+ delete channels[channel.id];
+ registry[id]=channels;
+ saveRegistry(registry);
 }
 
-module.exports = { track, retire, onVoiceUpdate, forget, sweep, _watched: watched };
+async function findVoiceChannel(guild,id){
+ if(guild.available===false || guild.client?.isReady?.()===false)throw Error('Discord server is temporarily unavailable.');
+ let channel;
+ try{channel=await guild.channels.fetch(id,{force:true});}
+ catch(error){if(unknownChannel(error))return null;throw error;}
+ if(!channel || channel.id!==id || guildId(channel)!==guild.id || channel.type!==ChannelType.GuildVoice){
+  throw Error('Discord channel lookup could not establish identity and ownership.');
+ }
+ return channel;
+}
+
+function occupants(channel){
+ const guild=channel.guild;
+ if(guild?.available===false || guild?.client?.isReady?.()===false)throw Error('Cannot validate channel occupancy without Discord gateway.');
+ if(guild?.voiceStates?.cache){
+  return [...guild.voiceStates.cache.values()].filter(voice=>voice.channelId===channel.id &&
+   !(voice.member || guild.members?.cache?.get(voice.id))?.user?.bot)
+   .map(voice=>({id:voice.id,member:voice.member || guild.members?.cache?.get(voice.id)}));
+ }
+ if(!channel.members || guild)throw Error('Discord voice occupancy is unavailable.');
+ return [...channel.members.entries()].filter(([,member])=>!member.user?.bot).map(([id,member])=>({id,member}));
+}
+
+async function tryDeleteEmpty(channel){
+ if(deleting.has(channel.id))return deleting.get(channel.id);
+ async function remove(){
+  if(occupants(channel).length)return false;
+  try{await channel.delete('Shotcaller owned party channel cleanup');}
+  catch(error){if(!unknownChannel(error))throw error;}
+  forget(channel);
+  return true;
+ }
+ const task=remove();
+ deleting.set(channel.id,task);
+ try{return await task;}
+ finally{deleting.delete(channel.id);}
+}
+
+async function retire(channel,logicalSessionId){
+ track(channel,logicalSessionId,true);
+ watched.set(channel.id,channel);
+ let fresh;
+ try{
+  fresh=channel.guild?await findVoiceChannel(channel.guild,channel.id):await channel.fetch();
+ }catch(error){if(!unknownChannel(error))throw error;}
+ if(!fresh){forget(channel);return;}
+ await tryDeleteEmpty(fresh);
+}
+
+async function validateDestination(guild,destinationId,ownedIds){
+ if(!destinationId || ownedIds.includes(destinationId))throw httpError('Choose a separate destination voice channel.',400);
+ const destination=await findVoiceChannel(guild,destinationId);
+ if(!destination)throw httpError('The destination voice channel is unavailable.');
+ if(!destination.permissionsFor?.(guild.members.me)?.has([
+  PermissionFlagsBits.ViewChannel,PermissionFlagsBits.Connect,PermissionFlagsBits.MoveMembers
+ ]))throw httpError('The bot lacks permission to move users into the destination channel.',403);
+ return destination;
+}
+
+async function validateCleanupSource(guild,id){
+ const channel=await findVoiceChannel(guild,id);
+ if(channel && !channel.permissionsFor?.(guild.members.me)?.has(PermissionFlagsBits.MoveMembers)){
+  throw httpError('The bot lacks permission to move or disconnect users from the managed channel.',403);
+ }
+ return channel;
+}
+
+async function waitForVoiceMoves(guild,sourceId,moved){
+ const stillHere=()=>moved.some(id=>guild.voiceStates.cache.get(id)?.channelId===sourceId);
+ if(!stillHere() || !guild.client?.on || !guild.client.removeListener)return;
+ // REST acknowledgement and the Gateway membership update can arrive in either order.
+ await new Promise(resolve=>{
+  let timer;
+  const finish=()=>{
+   clearTimeout(timer);
+   guild.client.removeListener('voiceStateUpdate',changed);
+   resolve();
+  };
+  const changed=()=>{if(!stillHere())finish();};
+  timer=setTimeout(finish,1000);
+  guild.client.on('voiceStateUpdate',changed);
+  changed();
+ });
+}
+
+async function cleanupOwned(guild,id,options,item){
+ if(!item?.created || item.id!==id)throw Error('Channel ownership is unconfirmed.');
+ const channel=options?await validateCleanupSource(guild,id):await findVoiceChannel(guild,id);
+ if(!channel){forget({id,guild});return;}
+ if(!options){await retire(channel,item.logicalSessionId);return;}
+ const destination=options.mode==='move'?await validateDestination(guild,options.destinationId,[id]):null;
+ if(!destination && options.mode!=='disconnect')throw Error('Select a valid session end mode.');
+ const pending=occupants(channel);
+ if(destination?.full && pending.length)throw httpError('The destination voice channel is full. The managed channel was preserved.');
+ const moved=[];
+ for(const occupant of pending){
+  try{
+   const member=occupant.member || await guild.members.fetch(occupant.id);
+   // A voluntary move may have completed while a missing member was fetched.
+   if(guild.voiceStates.cache.get(occupant.id)?.channelId!==id)continue;
+   if(destination?.full)break;
+   await member.voice.setChannel(destination,'Shotcaller managed party cleanup');
+   moved.push(occupant.id);
+  }catch{
+   // Discord move failures do not identify the participant platform reliably. Never use
+   // Disconnect as a fallback to a failed Move. Keep unresolved participants for a later retry.
+  }
+ }
+ await waitForVoiceMoves(guild,id,moved);
+ if(!await tryDeleteEmpty(channel)){
+  const count=occupants(channel).length;
+  throw httpError(`Managed channel was preserved. Cleanup is pending confirmation for ${count} participant(s).`);
+ }
+}
+
+async function onVoiceUpdate(oldState,newState){
+ for(const id of new Set([oldState?.channelId,newState?.channelId])){
+  const channel=watched.get(id);
+  if(!channel)continue;
+  const fresh=channel.guild?await findVoiceChannel(channel.guild,id):await channel.fetch();
+  if(fresh)await tryDeleteEmpty(fresh);
+  else forget(channel);
+ }
+}
+
+async function sweep(guild,exclude=[]){
+ const retained=registryFor(loadRegistry(),guild.id);
+ let count=0;
+ for(const [id,entry] of Object.entries(retained)){
+  if(!entry.retired || exclude.includes(id))continue;
+  const channel=await findVoiceChannel(guild,id);
+  if(channel)await retire(channel,entry.logicalSessionId);
+  else forget({id,guild});
+  count++;
+ }
+ return count;
+}
+
+module.exports={track,retire,cleanupOwned,validateCleanupSource,validateDestination,findVoiceChannel,onVoiceUpdate,forget,sweep,_watched:watched};

@@ -1,5 +1,8 @@
 # GuildHub 1.43.24 + Shotcaller 4.4.1 — update guide
 
+> **Historical (4.4.1).** For Shotcaller **4.7.0** with GuildHub **1.47.0** follow **RELEASE_NOTES_4.7.0.md** and
+> **docs/forward-recovery.md** instead; this guide does not cover the mandatory 4.7.0 offline runtime migration.
+
 These are source packages for the existing home-server Docker / Portainer deployment. Update both applications. No new service, database, bot token or environment variable is required.
 
 ## Install with your server administrator

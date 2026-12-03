@@ -1,6 +1,12 @@
-# Shotcaller 4.4.1
+# Shotcaller 4.7.0
 
 This package is a self-hosted Discord Shotcaller application.
+
+## Release 4.7.0
+
+Companion GuildHub version: **1.47.0**. Production image tag `shotcaller:4.7.0`. Read **RELEASE_NOTES_4.7.0.md** before
+updating from 4.6.0: the upgrade includes a **mandatory offline runtime migration** (`docs/forward-recovery.md`).
+The sections below describe earlier releases and are kept for reference.
 
 ## Release 4.4.1
 

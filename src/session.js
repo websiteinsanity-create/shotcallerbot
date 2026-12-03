@@ -7,12 +7,21 @@ const { joinVoiceChannel, entersState, VoiceConnectionStatus, createAudioPlayer,
 const {MainCaller}=require("./main-caller");
 const config = require("./config");
 const { Relay } = require("./relay");
-const { AudioRouter } = require("./audio");
+const { AudioRouter, prioritySourceIsCurrent } = require("./audio");
 const { watchSpeakingFlags } = require("./speakingflags");
 const janitor = require("./janitor");
+const { randomUUID } = require("node:crypto");
 
 // Discord's user-select menu allows at most 25 choices, so this can go up to 25.
 const MAX_ADDITIONAL_CALLERS=16;
+const definitiveRejection=error=>[400,401,403,404,429].includes(Number(error.status));
+// Discord's audit log can lag behind a channel creation; an operator may only confirm that an
+// unconfirmed creation produced nothing after this waiting period.
+const PENDING_CONFIRM_MS=60000;
+// AUD-1: a relay's voice socket can deliver the PTT key-down before the main client's gateway reports the
+// user's move into that relay's channel. Such a hold is kept briefly and applied when the move arrives.
+const PENDING_PRIORITY_MS=1500;
+const operationConflict=message=>Object.assign(Error(message),{status:409});
 
 class Session {
   // channel: the voice channel that becomes Party 1 ("commandVoice") - the Discord command passes whoever ran
@@ -27,6 +36,8 @@ class Session {
     // createdChannels holds the bot-made Party 2..N channels, deleted on stop if empty.
     // relays[j] is the relay bot sitting in channels[j] — one per party, Party 1 included.
     this.channels=[]; this.createdChannels=[]; this.relays=[]; this.muted=false;
+    this.relaySlots=Array.from({length:this.count},(_,index)=>index);
+    this.pendingPartyRecoveries=new Map();
     this.dedicated=callerId?new Set([callerId]):new Set();
     this.mainCaller=new MainCaller(callerId);this.paused=false;this.followGeneration=0;this.followSignature=null;this.followRetryAt=0;
     // Additional callers (up to MAX_ADDITIONAL_CALLERS): can push a time-limited callout from ANY party out to every other party.
@@ -36,59 +47,65 @@ class Session {
     this.callerRoleId=null; this.fetchingMembers=new Set();
     this.calloutOpen=new Map(); this.calloutTimers=new Map();   // button window: userId -> bool / timer
     this.priorityHeld=new Map(); this.priorityTimers=new Map(); // held Push to Talk (Priority) key
+    this.pendingPriority=new Map(); // AUD-1: early key-down awaiting the gateway move (userId -> {source,flags,at})
+    this.prioritySources=new Map();
     this.bridge=null; this.panelMessage=null; this.main=null;
     this.config=config; this.audio=null;
   }
 
   cancelStart(){this.startCancelled=true;}
   ensureStarting(){if(this.startCancelled)throw Error("Session start cancelled.");}
-  async start(){
+  async start({reuseChannels=false}={}){
     this.ensureStarting();
     if(!Number.isInteger(this.count) || this.count<1)throw Error("Choose a positive whole party count.");
     // One relay bot per party, including the shotcaller's own. Check BEFORE creating anything so a
     // shortage of tokens can't leave half-built channels behind.
-    if(config.relayTokens.length<this.count){
+    if(this.relaySlots.some(slot=>!config.relayTokens[slot])){
       throw new Error(`Need one relay bot per party (including your own): ${this.count} parties but only ${config.relayTokens.length} relay token(s) configured.`);
     }
 
-    const tokens=config.relayTokens.slice(0,this.count);
+    const tokens=this.relaySlots.map(slot=>config.relayTokens[slot]);
     if(new Set(tokens).size!==tokens.length || tokens.includes(config.mainToken))throw Error("Main and relay bots must use distinct tokens.");
     const perms=this.commandVoice.permissionsFor?.(this.guild.members.me);
     if(perms && !perms.has(PermissionFlagsBits.ViewChannel))throw Error("Main control bot cannot view the selected voice channel.");
     await this.loadCallers();
     this.ensureStarting();
 
-    this.channels=[this.commandVoice];
-    if(this.restoreSpec?.channels?.length){
-      for(let index=1;index<this.count;index++){const item=this.restoreSpec.channels[index];let c;
-        if(item)try{c=await this.guild.channels.fetch(item.id);}catch{}
-        if(c && c.guild.id===this.guild.id && c.type===ChannelType.GuildVoice){this.channels[index]=c;if(item.created)this.createdChannels.push(c);}
+    if(!reuseChannels){
+      this.channels=[this.commandVoice];
+      this.createdChannels=[];
+      if(this.restoreSpec?.channels?.length){
+        for(let index=1;index<this.count;index++){
+          const item=this.restoreSpec.channels[index];
+          if(!item)continue;
+          const channel=await janitor.findVoiceChannel(this.guild,item.id);
+          if(!channel && !item.created)throw Error('The original party channel was deleted and cannot be safely replaced.');
+          if(channel){
+            this.channels[index]=channel;
+            if(item.created)this.createdChannels.push(channel);
+          }
+        }
       }
       if(this.count>1)await this.createPartyChannels();
-    }else if(this.count>1) await this.createPartyChannels();
+      this.checkpoint?.();
+    }
     this.ensureStarting();
 
     // Post the callout button in every party's chat (the shotcaller's own channel too — best effort,
     // since that's an existing channel the bot may not be allowed to post in).
-    const secs=Math.round(config.calloutAutoOffMs/1000);
-    for(const c of this.channels){
+    for(const c of reuseChannels || this.restoreSpec?[]:this.channels){
       this.ensureStarting();
-      await c.send({
-        content:`🎙️ Talk normally with your party here.\nAdditional callers (**${config.additionalCallerRoleName}** role): press the button for a ${secs}-second callout to the main caller, or all other parties when no main caller is available. With an Alliance Bridge, only configured Bridge Mains receive callouts unless no Bridge Main is configured.`,
-        components:[this.calloutRow()]
-      }).catch(()=>{});
+      await this.postCallout(c);
     }
 
     this.ensureStarting();
     for(let j=0;j<this.channels.length;j++){
-      const relay=new Relay(config.relayTokens[j],j,{onFlags:(u,f)=>this.onSpeakingFlags(u,f),operation:this.operation,onVoiceState:(index,status,relay)=>this.onRelayState(index,status,relay)});
+      const relay=this.createRelay(this.relaySlots[j]);
       this.relays.push(relay); // registered first, so destroy() cleans it up even if login/connect fails
-      await relay.login();
+      await this.loginRelay(relay);
       this.ensureStarting();
-      if(relay.client.user.id===this.guild.client.user.id || this.relays.some(r=>r!==relay && r.client.user?.id===relay.client.user.id))throw Error("Each relay must have a distinct bot identity.");
-    this.ensureStarting();
       await relay.connect(this.channels[j].id,this.guild.id);
-    this.ensureStarting();
+      this.ensureStarting();
     }
 
     await Promise.all(this.relays.map(r=>entersState(r.connection,VoiceConnectionStatus.Ready,20000)));
@@ -96,10 +113,350 @@ class Session {
     if(this.relays.some(r=>r.client.isReady?.()===false || r.connection?.state.status!==VoiceConnectionStatus.Ready))throw Error("Not all relays are ready.");
     this.audio=new AudioRouter(this);
     this.wireReceivers();
-    this.voiceListener=()=>this.syncMainCaller();
+    this.voiceListener=(before,after)=>this.onVoiceStateUpdate(before,after);
     this.guild.client.on("voiceStateUpdate",this.voiceListener);
     this.followTimer=setInterval(()=>this.syncMainCaller(),1000);this.followTimer.unref?.();
-    this.syncMainCaller();if(this.restoreSpec?.paused)this.setPaused(true);this.onChanged?.();
+    this.syncMainCaller();
+    if(!reuseChannels && this.restoreSpec && this.pendingPartyAdd?.channelId){
+      try{await this.addParty();}
+      catch(error){
+        this.operation?.event('party.recovery.pending',{error,status:'pending'});
+        console.warn('[restore] Dynamic party remains pending; existing parties were restored.');
+      }
+    }
+  }
+
+  async postCallout(channel){
+    const secs=Math.round(config.calloutAutoOffMs/1000);
+    try{
+      await channel.send({
+        content:`🎙️ Talk normally with your party here.\nAdditional callers (**${config.additionalCallerRoleName}** role): press the button for a ${secs}-second callout to the main caller, or all other parties when no main caller is available. With an Alliance Bridge, only configured Bridge Mains receive callouts unless no Bridge Main is configured.`,
+        components:[this.calloutRow()]
+      });
+    }catch{}
+  }
+
+  createRelay(slot){
+    return new Relay(config.relayTokens[slot],slot,{
+      onFlags:(user,flags,source)=>this.onSpeakingFlags(user,flags,source),
+      onPriorityReset:source=>this.clearPrioritySource(source),
+      operation:this.operation,
+      onVoiceState:(_slot,status,relay)=>this.onRelayState(this.relays.indexOf(relay),status,relay)
+    });
+  }
+
+  async loginRelay(relay,replacing){
+    await relay.login();
+    this.ensureStarting();
+    if(!relay.client.user?.id || relay.client.user.id===this.guild.client.user.id ||
+      this.relays.some(r=>r!==relay && r!==replacing && r.client?.user?.id===relay.client.user.id)){
+      throw Error("Each relay must have a distinct bot identity.");
+    }
+  }
+
+  queuePartyRecovery(channelId){
+    const index=this.channels.findIndex(channel=>channel.id===channelId);
+    if(index<1 || !this.createdChannels.includes(this.channels[index]) ||
+      this.pendingPartyClose?.channelId===channelId)return false;
+    const slot=this.relaySlots[index];
+    if(!this.pendingPartyRecoveries.has(slot))this.pendingPartyRecoveries.set(slot,{slot,channelId});
+    return true;
+  }
+
+  async recoverOwnedParty(job){
+    const index=this.relaySlots.indexOf(job.slot);
+    const previousChannel=this.channels[index];
+    if(index<1 || previousChannel?.id!==job.channelId || !this.createdChannels.includes(previousChannel))return;
+    if(this.pendingPartyAdd || this.pendingPartyClose ||
+      (this.pendingCreate!=null && !(job.reattach && this.pendingCreate===index))){
+      throw operationConflict('Complete the pending channel operation before recovering this party.');
+    }
+    let channel=await janitor.findVoiceChannel(this.guild,job.channelId);
+    if(channel && !job.reattach)return; // A stale channel-delete event must never create a replacement.
+    if(!channel){
+      if(this.pendingCreate!=null)throw operationConflict('The prior channel creation must be reconciled first.');
+      const {parentId,overwrites}=await this.partyLayout();
+      channel=await this.createWithCheckpoint(index,reason=>this.makePartyChannel(previousChannel.name,parentId,overwrites,reason),replacement=>{
+        this.channels[index]=replacement;
+        this.createdChannels=this.createdChannels.map(owned=>owned===previousChannel?replacement:owned);
+        job.channelId=replacement.id;
+        job.reattach=true;
+      });
+    }else if(this.pendingCreate===index){
+      // Discord returned the new ID in this process but checkpointing it failed. Persist that exact ID before reattaching.
+      const operation=this.pendingCreateOperation;
+      this.pendingCreate=null;this.pendingCreateOperation=null;
+      try{this.checkpoint?.();}
+      catch(error){this.pendingCreate=index;this.pendingCreateOperation=operation;throw error;}
+    }
+    janitor.track(channel,this.logicalSessionId);
+    // A failed full transport restart has no active transport to preserve. Leave reattachment
+    // to its normal retry after this targeted repair restores the durable channel mapping.
+    if(this.degraded && this.startCancelled)return {channelId:channel.id,name:channel.name};
+    const previousRelay=this.relays[index];
+    this.audio?.dropTarget(previousRelay);
+    this.audio?.dropReceiver(previousRelay?.connection?.receiver);
+    if(previousRelay)this.clearPrioritySource(previousRelay);
+    await previousRelay?.destroy();
+    const relay=this.createRelay(job.slot);
+    try{
+      await this.loginRelay(relay,previousRelay);
+      await relay.connect(channel.id,this.guild.id);
+      if(relay.client.isReady?.()===false || relay.connection?.state.status!==VoiceConnectionStatus.Ready){
+        throw Error('The replacement relay is not ready.');
+      }
+    }catch(error){
+      await relay.destroy().catch(cleanup=>{
+        this.operation?.event('party.relay.cleanup.failed',{error:cleanup,status:'failed'});
+      });
+      throw error;
+    }
+    this.relays[index]=relay;
+    this.wireReceiver(index);
+    this.followSignature=null;
+    this.syncMainCaller();
+    this.bridge?.reconcile();
+    this.audio?.refreshTargets();
+    this.resumeSpeaking();
+    await this.postCallout(channel);
+    return {channelId:channel.id,name:channel.name};
+  }
+
+  onVoiceStateUpdate(before,after){
+    if(after?.guild?.id===this.guild.id && before?.channelId!==after.channelId && after.id){
+      const userId=after.id;
+      const source=this.prioritySources.get(userId);
+      // The destination relay may get the first key frame before the main client sees this event.
+      // Preserve a hold already tied to the destination, and discard buffered routes from the old source.
+      const sourceChannel=source===this.main?this.mainChannelId:source?.channelId;
+      if(this.priorityHeld.has(userId) && sourceChannel!==after.channelId)this.clearPriorityUser(userId);
+      if(before?.channelId)this.audio?.dropUserSource?.(userId,before.channelId);
+      const pending=this.pendingPriority?.get(userId);
+      if(pending){
+        this.pendingPriority.delete(userId);
+        if(Date.now()-pending.at<=PENDING_PRIORITY_MS)this.onSpeakingFlags(userId,pending.flags,pending.source,{deferred:true});
+      }
+    }
+    this.syncMainCaller();
+  }
+
+  async restart(){
+    if(this.guild.available===false || this.guild.client.isReady?.()===false)throw Error('Discord server is temporarily unavailable.');
+    // Resolve every existing slot before shutting audio down. An uncertain or missing ID never causes creation.
+    const channels=[];
+    for(const channel of this.channels){
+      const current=await janitor.findVoiceChannel(this.guild,channel.id);
+      if(!current)throw Error('A managed channel is missing. Reconcile the channel before restarting.');
+      channels.push(current);
+    }
+    const createdIds=new Set(this.createdChannels.map(channel=>channel.id));
+    try{
+      this.music?.stop('restart');
+      await this.disconnectTransport();
+      this.commandVoice=channels[0];
+      this.channels=channels;
+      this.createdChannels=channels.filter(channel=>createdIds.has(channel.id));
+      this.startCancelled=false;
+      await this.start({reuseChannels:true});
+      this.degraded=false;
+    }catch(error){
+      this.degraded=true;
+      await this.disconnectTransport().catch(()=>{});
+      throw error;
+    }
+  }
+
+  async addParty(){
+    if(this.pendingPartyClose || this.pendingCreate!=null)throw operationConflict('Complete the pending channel operation before creating a party.');
+    if(this.guild.available===false || this.guild.client.isReady?.()===false)throw Error('Discord server is temporarily unavailable.');
+    const current=this.pendingPartyAdd;
+    if(current && !current.channelId){
+      throw operationConflict('The previous Discord channel creation is unconfirmed. Reconcile it before creating another party.');
+    }
+    const usedSlots=new Set(this.relaySlots);
+    const usedTokens=new Set(this.relaySlots.map(slot=>config.relayTokens[slot]));
+    const slot=current?.slot ?? config.relayTokens.findIndex((token,index)=>
+      index<12 && token && token!==config.mainToken && !usedSlots.has(index) && !usedTokens.has(token));
+    if(this.count>=12 || slot<0 || usedSlots.has(slot) || !config.relayTokens[slot] ||
+      usedTokens.has(config.relayTokens[slot]) || config.relayTokens[slot]===config.mainToken){
+      throw operationConflict('No available relay bot can be allocated to another party.');
+    }
+    if(current && current.index!==this.count)throw operationConflict('The pending party no longer matches this session.');
+    const relay=this.createRelay(slot);
+    let channel;
+    try{
+      await this.loginRelay(relay);
+      if(current){
+        if(this.channels.some(item=>item.id===current.channelId))throw operationConflict('The pending channel already belongs to this session.');
+        channel=await janitor.findVoiceChannel(this.guild,current.channelId);
+      }
+      if(!channel){
+        const {parentId,overwrites}=await this.partyLayout();
+        const occupiedNames=new Set(this.channels.map(item=>item.name));
+        let number=2;
+        while(occupiedNames.has(`Party ${number}`))number++;
+        const pending={index:this.count,slot,name:current?.name || `Party ${number}`,
+          operationId:randomUUID(),channelId:null,requestedAt:Date.now()};
+        this.pendingPartyAdd=pending;
+        try{this.checkpoint?.();}
+        catch(error){this.pendingPartyAdd=current;throw error;}
+        try{
+          channel=await this.makePartyChannel(pending.name,parentId,overwrites,this.partyCreationReason(pending));
+        }catch(error){
+          if(definitiveRejection(error)){
+            this.pendingPartyAdd=null;
+            try{this.checkpoint?.();}
+            catch(writeError){this.pendingPartyAdd=pending;throw writeError;}
+          }
+          throw error;
+        }
+        this.pendingPartyAdd={...pending,channelId:channel.id};
+        this.checkpoint?.();
+      }
+      janitor.track(channel,this.logicalSessionId);
+      await relay.connect(channel.id,this.guild.id);
+      if(relay.client.isReady?.()===false || relay.connection?.state.status!==VoiceConnectionStatus.Ready){
+        throw Error('The new party relay is not ready.');
+      }
+      const pending=this.pendingPartyAdd;
+      this.channels.push(channel);
+      this.createdChannels.push(channel);
+      this.relaySlots.push(slot);
+      this.relays.push(relay);
+      this.count++;
+      this.pendingPartyAdd=null;
+      try{this.checkpoint?.();}
+      catch(error){
+        this.channels.pop();
+        this.createdChannels.pop();
+        this.relaySlots.pop();
+        this.relays.pop();
+        this.count--;
+        this.pendingPartyAdd=pending;
+        throw error;
+      }
+    }catch(error){
+      await relay.destroy().catch(cleanup=>{
+        this.operation?.event('party.relay.cleanup.failed',{error:cleanup,status:'failed'});
+      });
+      throw error;
+    }
+    this.wireReceiver(this.count-1);
+    this.followSignature=null;
+    this.syncMainCaller();
+    this.bridge?.reconcile();
+    this.audio?.refreshTargets();
+    this.resumeSpeaking();
+    await this.postCallout(channel);
+    return {channelId:channel.id,name:channel.name};
+  }
+
+  partyCreationReason(pending){
+    return `Shotcaller party creation ${this.logicalSessionId} / ${pending.operationId}`;
+  }
+
+  async reconcilePartyAdd(channelId){
+    const pending=this.pendingPartyAdd;
+    if(!pending || pending.channelId)throw operationConflict('This party creation does not need channel reconciliation.');
+    if(this.channels.some(item=>item.id===channelId))throw operationConflict('The channel already belongs to the session.');
+    if(!this.guild.fetchAuditLogs)throw operationConflict('Discord does not expose channel creation ownership for this server.');
+    const logs=await this.guild.fetchAuditLogs({type:10,limit:100,user:this.guild.client.user.id});
+    const expected=this.partyCreationReason(pending);
+    const owned=logs.entries.some(entry=>entry.targetId===channelId && entry.executorId===this.guild.client.user.id && entry.reason===expected);
+    if(!owned)throw operationConflict('Discord audit evidence does not confirm ownership of that channel.');
+    const channel=await janitor.findVoiceChannel(this.guild,channelId);
+    if(!channel)throw operationConflict('The verified channel has already been deleted. Reconcile the pending request with the operator.');
+    this.pendingPartyAdd={...pending,channelId};
+    this.checkpoint?.();
+    return this.addParty();
+  }
+
+  // SES-2: resolve an unconfirmed dynamic add whose Discord channel ID is unknown. Audit evidence for the
+  // recorded operation reason adopts the channel; without evidence the operator may confirm absence after
+  // PENDING_CONFIRM_MS. Nothing is ever deleted here and no second channel is created.
+  async auditedChannel(reason){
+    if(!this.guild.fetchAuditLogs)return {available:false,channelId:null};
+    let logs;
+    try{logs=await this.guild.fetchAuditLogs({type:10,limit:100,user:this.guild.client.user.id});}
+    catch{return {available:false,channelId:null};}
+    const entry=logs.entries.find?.(item=>item.executorId===this.guild.client.user.id && item.reason===reason) ||
+      [...(logs.entries.values?.() || [])].find(item=>item.executorId===this.guild.client.user.id && item.reason===reason);
+    return {available:true,channelId:entry?.targetId || null};
+  }
+
+  async resolvePendingPartyAdd({confirmAbsent=false}={}){
+    const pending=this.pendingPartyAdd;
+    if(!pending || pending.channelId)throw operationConflict('There is no unconfirmed party creation to resolve.');
+    const reason=this.partyCreationReason(pending);
+    const evidence=await this.auditedChannel(reason);
+    if(evidence.channelId){
+      if(this.channels.some(item=>item.id===evidence.channelId))throw operationConflict('The audited channel already belongs to the session.');
+      const channel=await janitor.findVoiceChannel(this.guild,evidence.channelId);
+      if(channel){
+        this.pendingPartyAdd={...pending,channelId:channel.id};
+        try{this.checkpoint?.();}catch(error){this.pendingPartyAdd=pending;throw error;}
+        return {...await this.addParty(),resolution:'adopted'};
+      }
+    }else{
+      if(confirmAbsent!==true)throw operationConflict(evidence.available
+        ?'Discord shows no channel for this operation yet. Confirm absence to abandon it.'
+        :'Discord audit evidence is unavailable. Confirm absence to abandon this operation.');
+      if(Date.now()-(Number(pending.requestedAt) || 0)<PENDING_CONFIRM_MS){
+        throw operationConflict('Wait at least 60 seconds after the failed creation before confirming that no channel exists.');
+      }
+    }
+    this.pendingPartyAdd=null;
+    try{this.checkpoint?.();}catch(error){this.pendingPartyAdd=pending;throw error;}
+    this.operation?.event('party.add.abandoned',{status:'abandoned',reason,channelId:evidence.channelId});
+    console.warn(`[party] Unconfirmed party creation abandoned (${evidence.channelId?'audited channel already deleted':'operator confirmed absence'}): "${reason}".`);
+    return {channelId:null,name:pending.name,resolution:evidence.channelId?'deleted':'abandoned'};
+  }
+
+  // Ambiguous creations that End cannot clean up (unknown channel ID). They are logged with their audit
+  // reason so an operator can find a channel Discord may still have created.
+  orphanCandidates(){
+    const items=[];
+    if(this.pendingPartyAdd && !this.pendingPartyAdd.channelId)items.push({kind:'party-add',name:this.pendingPartyAdd.name,reason:this.partyCreationReason(this.pendingPartyAdd)});
+    if(this.pendingCreate!=null)items.push({kind:'channel-create',slot:this.pendingCreate,reason:this.pendingCreateOperation?.reason || null});
+    return items;
+  }
+
+  async closeParty(channelId,options){
+    if(this.pendingPartyAdd || this.pendingCreate!=null)throw operationConflict('Resolve pending party creation before closing another party.');
+    const index=this.channels.findIndex(channel=>channel.id===channelId);
+    if(index<1 || !this.createdChannels.includes(this.channels[index]))throw operationConflict('The channel is not a bot-managed party of this session.');
+    const requested=typeof options==='string'?{mode:'move',destinationId:options}:options;
+    if(!requested || !['move','disconnect'].includes(requested.mode))throw Object.assign(Error('Choose Move Players or Disconnect Players.'),{status:400});
+    const {mode}=requested;
+    const destinationId=mode==='move'?requested.destinationId || config.partyCloseDestinations?.get(this.guild.id):undefined;
+    const existing=this.pendingPartyClose;
+    // A pending close for the same channel may be retried with a newly chosen, validated action (SES-7, as SES-6).
+    if(existing && existing.channelId!==channelId){
+      throw operationConflict('Complete the existing party cleanup before closing another party.');
+    }
+    if(mode==='move')await janitor.validateDestination(this.guild,destinationId,this.createdChannels.map(channel=>channel.id));
+    await janitor.validateCleanupSource(this.guild,channelId);
+    this.pendingPartyClose={channelId,mode,...(destinationId?{destinationId}:{})};
+    try{this.checkpoint?.();}
+    catch(error){this.pendingPartyClose=existing ?? null;throw error;}
+    await janitor.cleanupOwned(this.guild,channelId,{mode,destinationId},{id:channelId,created:true});
+    const relay=this.relays[index];
+    this.audio?.dropTarget(relay);
+    this.audio?.dropReceiver(relay?.connection?.receiver);
+    await relay?.destroy();
+    this.relays.splice(index,1);
+    this.channels.splice(index,1);
+    this.pendingPartyRecoveries.delete(this.relaySlots[index]);
+    this.relaySlots.splice(index,1);
+    this.createdChannels=this.createdChannels.filter(channel=>channel.id!==channelId);
+    this.count--;
+    this.pendingPartyClose=null;
+    this.checkpoint?.();
+    this.followSignature=null;
+    this.syncMainCaller();
+    this.bridge?.reconcile();
+    this.audio?.refreshTargets();
+    return {channelId,mode};
   }
 
   resumeSpeaking(){
@@ -116,18 +473,20 @@ class Session {
   //  - every relay listens to its own party, so a dedicated caller who has been moved to another party is still
   //    heard by everyone else, and an additional caller's callout is picked up wherever they stand.
   wireReceiver(index){
-    const receiver=this.relays[index]?.connection?.receiver;
+    const relay=this.relays[index];
+    const receiver=relay?.connection?.receiver;
     if(!receiver || this.wiredReceivers?.has(receiver))return;
     this.wiredReceivers ||= new WeakSet();this.wiredReceivers.add(receiver);
     receiver.speaking.on('start',userId=>{
-      const relay=this.relays[index];if(relay?.connection?.receiver!==receiver || relay.connection.state.status!=='ready' || relay.client?.isReady?.()===false)return;
-      if(this.dedicated.has(userId) && !this.additionalCallActive(userId))return this.audio.broadcast(userId,index,receiver);
-      if(this.additionalCallActive(userId))this.audio.additionalBroadcast(index,userId,receiver);
+      const currentIndex=this.relays.indexOf(relay);
+      if(currentIndex<0 || relay.connection?.receiver!==receiver || relay.connection.state.status!=='ready' || relay.client?.isReady?.()===false)return;
+      if(this.dedicated.has(userId) && !this.additionalCallActive(userId))return this.audio.broadcast(userId,currentIndex,receiver);
+      if(this.additionalCallActive(userId))this.audio.additionalBroadcast(currentIndex,userId,receiver);
     });
   }
   wireReceivers(){for(let index=0;index<this.relays.length;index++)this.wireReceiver(index);}
   onRelayState(index,status,relay){
-    if(!this.audio || this.startCancelled)return;
+    if(index<0 || !this.audio || this.startCancelled)return;
     if(status!=='ready'){
       this.audio.dropTarget(relay);this.audio.dropReceiver(relay.connection?.receiver);
       this.syncMainCaller();this.bridge?.reconcile();this.audio.refreshTargets();return;
@@ -143,19 +502,32 @@ class Session {
   setDedicated(ids){
     this.mainCaller.select(ids);this.dedicated=new Set(ids);this.audio?.stopBroadcast();
     for(const id of ids)this.audio?.stopAdditionalFor(id);
-    this.followSignature=null;this.syncMainCaller();this.onChanged?.();this.onChanged?.();
+    this.followSignature=null;this.syncMainCaller();this.onChanged?.();
   }
   setPaused(value){
-    this.paused=!!value;this.mainCaller.pause(this.paused);this.audio?.stop();
-    for(const map of [this.calloutTimers,this.priorityTimers]){for(const t of map.values())clearTimeout(t);map.clear();}
-    this.calloutOpen.clear();this.priorityHeld.clear();
-    this.onChanged?.();this.bridge?.reconcile();
+    const prior=this.paused;
+    this.paused=!!value;
+    try{this.onChanged?.();}catch(error){this.paused=prior;throw error;}
+    this.mainCaller.pause(this.paused);this.audio?.stop({preserveMusic:true});
+    if(this.paused)this.music?.onPaused?.();
+    this.clearSpeechWindows();
+    this.bridge?.reconcile();
     if(!this.paused){
       this.syncMainCaller();
       const user=this.mainCaller.id;
       for(let i=0;i<this.relays.length;i++){const receiver=this.relays[i].connection?.receiver;if(user && receiver?.speaking?.users?.has(user))this.audio?.broadcast(user,i,receiver);}
       if(user && this.main?.receiver?.speaking?.users?.has(user))this.audio?.broadcast(user,-1,this.main.receiver);
     }
+  }
+  clearSpeechWindows(){
+    for(const map of [this.calloutTimers,this.priorityTimers]){
+      for(const timer of map.values())clearTimeout(timer);
+      map.clear();
+    }
+    this.calloutOpen?.clear();
+    this.pendingPriority?.clear();
+    this.priorityHeld?.clear();
+    this.prioritySources?.clear();
   }
   syncMainCaller(){
     if(this.startCancelled || this.paused)return;
@@ -171,7 +543,8 @@ class Session {
     if(signature===this.followSignature && (managed || !channelId || ready || this.followPending || Date.now()<this.followRetryAt))return;
     this.followSignature=signature;this.followRetryAt=Date.now()+5000;
     const generation=++this.followGeneration;this.followPending=false;
-    this.audio?.stopBroadcast();this.audio?.dropTarget(this.followTarget);this.followPlayer?.stop(true);const previousMain=this.main;this.main=null;try{previousMain?.destroy();}catch{}
+    this.audio?.stopBroadcast();this.audio?.dropTarget(this.followTarget);this.followPlayer?.stop(true);const previousMain=this.main;this.main=null;
+    this.stopFollowFlags?.();this.stopFollowFlags=null;try{previousMain?.destroy();}catch{}
     this.main=null;this.mainChannelId=null;this.followTarget=null;this.followError=null;
     this.audio?.refreshTargets();
     if(!id || !channelId || managed)return;
@@ -199,7 +572,10 @@ class Session {
     await entersState(conn,VoiceConnectionStatus.Ready,20000);
     if(generation!==this.followGeneration || this.startCancelled){try{conn.destroy();}catch{}return;}
     this.followTarget={playOpus:stream=>{if(this.paused || this.main!==conn || conn.state.status!=='ready'){stream.destroy();return;}this.followPlayer.play(createAudioResource(stream,{inputType:StreamType.Opus}));}};
-    watchSpeakingFlags(conn,'main follow '+this.guild.id,(user,flags)=>{if(this.main===conn)this.onSpeakingFlags(user,flags);});
+    const stopFlags=watchSpeakingFlags(conn,'main follow '+this.guild.id,
+      (user,flags)=>{if(this.main===conn)this.onSpeakingFlags(user,flags,conn);},
+      ()=>this.clearPrioritySource(conn));
+    this.stopFollowFlags=typeof stopFlags==='function'?stopFlags:null;
     conn.receiver.speaking.on('start',user=>{if(this.main!==conn || conn.state.status!=='ready')return;if(this.additionalCallActive(user))this.audio.additionalBroadcast(-1,user,conn.receiver);else if(this.dedicated.has(user))this.audio.broadcast(user,-1,conn.receiver);});
     this.mainCaller.observe(channelId,true);this.bridge?.reconcile();this.audio?.refreshTargets();
   }
@@ -209,16 +585,19 @@ class Session {
   //               across, so exactly the people who can see and join the shotcaller's channel can see and join
   //               the parties (and nothing is accidentally opened up to the whole server).
   //  "category" — the old behaviour: a separate "Shotcaller Parties" category, open to everyone.
-  async createPartyChannels(){
-    // Clear out any channels an earlier run left behind (empty ones go now, occupied ones when they empty).
-    await janitor.sweep(this.guild,this.channels.filter(Boolean).map(c=>c.id)).catch(e=>console.warn("[cleanup] sweep failed:",e.message));
-
+  async partyLayout(){
     let parentId=null, overwrites;
     if(config.partyPlacement==="category"){
       let cat=this.guild.channels.cache.find(c=>c.type===ChannelType.GuildCategory && c.name===config.partyCategoryName);
       const wantPos=config.partyCategoryPosition;
-      if(!cat) cat=await this.guild.channels.create({name:config.partyCategoryName,type:ChannelType.GuildCategory,...(wantPos!==null?{position:wantPos}:{})});
-      else if(wantPos!==null && cat.position!==wantPos) await cat.setPosition(wantPos).catch(e=>console.warn(`[cleanup] couldn't move the category to position ${wantPos}: ${e.message}`));
+      if(!cat){
+        const channels=await this.guild.channels.fetch();
+        cat=channels.find(channel=>channel.type===ChannelType.GuildCategory && channel.name===config.partyCategoryName);
+        if(!cat){
+          const options={name:config.partyCategoryName,type:ChannelType.GuildCategory,...(wantPos!==null?{position:wantPos}:{})};
+          cat=await this.createWithCheckpoint(0,reason=>this.guild.channels.create({...options,reason}));
+        }
+      }
       parentId=cat.id;
       overwrites=[{id:this.guild.roles.everyone.id,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.Connect,PermissionFlagsBits.Speak]}];
     }else{
@@ -226,30 +605,95 @@ class Session {
       overwrites=[...(this.commandVoice.permissionOverwrites?.cache?.values?.()||[])].map(o=>({id:o.id,type:o.type,allow:o.allow.bitfield,deny:o.deny.bitfield}));
     }
 
+    return {parentId,overwrites};
+  }
+
+  async createPartyChannels(){
+    if(Array.from({length:this.count-1},(_,index)=>this.channels[index+1]).every(Boolean))return;
+    const {parentId,overwrites}=await this.partyLayout();
     for(let i=1;i<this.count;i++){
       if(this.channels[i])continue;
       this.ensureStarting();
       const began=Date.now();
-      const c=await this.makePartyChannel(`Party ${i+1}`,parentId,overwrites);
+      const c=await this.createWithCheckpoint(i,reason=>this.makePartyChannel(`Party ${i+1}`,parentId,overwrites,reason),channel=>{
+        this.channels[i]=channel;
+        this.createdChannels.push(channel);
+      });
       this.operation?.event("channel.created",{channelId:c.id,relay:i+1,durationMs:Date.now()-began});
-      janitor.track(c); // remembered on disk straight away, so cleanup can still find it after a restart
-      this.channels[i]=c;
-      this.createdChannels.push(c);
+      janitor.track(c,this.logicalSessionId);
       this.ensureStarting();
     }
   }
 
-  async makePartyChannel(name,parentId,overwrites){
-    const base={name,type:ChannelType.GuildVoice,...(parentId?{parent:parentId}:{})};
-    try{
-      return await this.guild.channels.create({...base,permissionOverwrites:overwrites});
-    }catch(e){
-      // Discord refuses to hand out a permission the bot doesn't hold itself, so copying a channel that grants
-      // something unusual can be rejected. Fall back to simply inheriting from the category.
-      if(e.code!==50013 || config.partyPlacement==="category") throw e;
-      console.warn(`[session] couldn't copy your channel's permissions onto "${name}" (${e.message}) — creating it to inherit from its category instead`);
-      return await this.guild.channels.create(base);
+  channelCreationReason(operationId){
+    return `Shotcaller channel creation ${this.logicalSessionId} / ${operationId}`;
+  }
+
+  // SES-1: every creation records an operation reason before Discord is called, so an ambiguous result can
+  // later be matched against the audit log (or consciously abandoned by an operator).
+  async createWithCheckpoint(index,create,remember=()=>{}){
+    const operationId=randomUUID();
+    const operation={operationId,reason:this.channelCreationReason(operationId),requestedAt:Date.now()};
+    this.pendingCreate=index;
+    this.pendingCreateOperation=operation;
+    try{this.checkpoint?.();}
+    catch(error){this.pendingCreate=null;this.pendingCreateOperation=null;throw error;}
+    let channel;
+    try{channel=await create(operation.reason);}
+    catch(error){
+      // A definitive rejection is safe to retry. A timeout or upstream failure could have created the channel.
+      if(definitiveRejection(error)){
+        this.pendingCreate=null;this.pendingCreateOperation=null;
+        this.checkpoint?.();
+      }
+      throw error;
     }
+    remember(channel);
+    this.pendingCreate=null;this.pendingCreateOperation=null;
+    try{this.checkpoint?.();}
+    catch(error){this.pendingCreate=index;this.pendingCreateOperation=operation;throw error;}
+    return channel;
+  }
+
+  async resolvePendingCreate({confirmAbsent=false}={}){
+    const index=this.pendingCreate,operation=this.pendingCreateOperation;
+    if(index==null)throw operationConflict('There is no unconfirmed channel creation to resolve.');
+    const evidence=operation?.reason?await this.auditedChannel(operation.reason):{available:false,channelId:null};
+    const job=[...this.pendingPartyRecoveries.values()].find(item=>this.relaySlots.indexOf(item.slot)===index);
+    const restore=()=>{this.pendingCreate=index;this.pendingCreateOperation=operation;};
+    if(evidence.channelId){
+      const channel=index>0?await janitor.findVoiceChannel(this.guild,evidence.channelId):null;
+      if(channel){
+        if(!job || this.channels.some(item=>item.id===channel.id))throw operationConflict('The audited channel cannot be matched to a pending party repair.');
+        const previous=this.channels[index];
+        this.channels[index]=channel;
+        this.createdChannels=this.createdChannels.map(owned=>owned===previous?channel:owned);
+        this.pendingCreate=null;this.pendingCreateOperation=null;
+        try{this.checkpoint?.();}
+        catch(error){restore();this.channels[index]=previous;this.createdChannels=this.createdChannels.map(owned=>owned===channel?previous:owned);throw error;}
+        job.channelId=channel.id;job.reattach=true;job.retryAt=0;
+        janitor.track(channel,this.logicalSessionId);
+        return {channelId:channel.id,name:channel.name,resolution:'adopted'};
+      }
+    }else{
+      if(confirmAbsent!==true)throw operationConflict(evidence.available
+        ?'Discord shows no channel for this operation yet. Confirm absence to abandon it.'
+        :'Discord audit evidence is unavailable. Confirm absence to abandon this operation.');
+      if(Date.now()-(Number(operation?.requestedAt) || 0)<PENDING_CONFIRM_MS){
+        throw operationConflict('Wait at least 60 seconds after the failed creation before confirming that no channel exists.');
+      }
+    }
+    this.pendingCreate=null;this.pendingCreateOperation=null;
+    try{this.checkpoint?.();}catch(error){restore();throw error;}
+    if(job)job.retryAt=0;
+    this.operation?.event('channel.create.abandoned',{status:'abandoned',reason:operation?.reason || null,channelId:evidence.channelId});
+    console.warn(`[party] Unconfirmed channel creation for slot ${index} abandoned: "${operation?.reason || 'reason not recorded'}".`);
+    return {channelId:null,resolution:evidence.channelId?'deleted':'abandoned'};
+  }
+
+  async makePartyChannel(name,parentId,overwrites,reason){
+    return this.guild.channels.create({name,type:ChannelType.GuildVoice,permissionOverwrites:overwrites,
+      ...(parentId?{parent:parentId}:{}),...(reason?{reason}:{})});
   }
 
   // ---- Additional callers ----
@@ -293,6 +737,7 @@ class Session {
   additionalCallActive(userId){
     if(this.paused || !this.canCallout(userId)) return false;
     if(this.dedicated.has(userId) && (!this.bridge?.desired || this.bridge.paused)) return false; // the primary caller is already handled by the main broadcast
+    if(this.bridge?.canUsePriority?.(this.guild.id)===false)return false;
     return this.calloutOpen.get(userId)===true || this.priorityHeld.get(userId)===true;
   }
 
@@ -314,11 +759,12 @@ class Session {
 
   // Button: opens a window of calloutAutoOffMs, closes itself, or click again to close early.
   toggleCallout(userId){
-    if(this.paused || !this.canCallout(userId)) return null; // caller shows the "not authorised" message
+    if(this.paused || !this.canCallout(userId) || this.bridge?.canUsePriority?.(this.guild.id)===false)return null;
     clearTimeout(this.calloutTimers.get(userId));
     const next=!(this.calloutOpen.get(userId)===true);
     this.calloutOpen.set(userId,next);
     if(next){
+      this.music?.onPriority?.();
       if(this.dedicated.has(userId) && this.bridge?.desired)this.audio?.stopBroadcast();
       this.calloutTimers.set(userId,setTimeout(()=>{
         this.calloutOpen.set(userId,false); this.calloutTimers.delete(userId); this.stopIfIdle(userId);
@@ -334,24 +780,50 @@ class Session {
   // Raw speaking flags from any voice connection. Bit 4 is "priority speaker", which is what Discord's
   // "Push to Talk (Priority)" keybind should set — held key = open line, released = closed.
   // (Unverified until the [flags] log lines have been checked against a real key press.)
-  onSpeakingFlags(userId,flags){
+  onSpeakingFlags(userId,flags,source,{deferred=false}={}){
     this.lastPrioritySignal={at:Date.now(),userId,flags:Number(flags),authorised:this.canCallout(userId),paused:this.paused};
     if(this.paused || !this.canCallout(userId)) return;
     const held=(Number(flags)&4)!==0;
-    if(held===(this.priorityHeld.get(userId)===true)) return;
+    const currentSource=this.prioritySources.get(userId);
+    if(!held && this.pendingPriority?.get(userId)?.source===source)this.pendingPriority.delete(userId);
+    if(held && this.bridge?.canUsePriority?.(this.guild.id)===false)return;
+    if(held && prioritySourceIsCurrent && !prioritySourceIsCurrent(this,userId,source)){
+      // Only a ready relay or the main follow connection may hold a pending key-down; it is re-checked in full
+      // when the gateway move arrives.
+      if(!deferred && (this.relays.includes(source) || (source && source===this.main)))this.pendingPriority?.set(userId,{source,flags,at:Date.now()});
+      return;
+    }
+    if(!held && source!==currentSource)return;
+    if(held===(this.priorityHeld.get(userId)===true) && (!held || source===currentSource)) return;
     clearTimeout(this.priorityTimers.get(userId));
     this.priorityHeld.set(userId,held);
     console.log(`[callout] ${userId} priority key ${held?"held":"released"}`);
     if(held){
+      this.music?.onPriority?.();
+      this.prioritySources.set(userId,source);
       if(this.dedicated.has(userId) && this.bridge?.desired)this.audio?.stopBroadcast();
       // Safety net: a lost "released" message must never leave a line stuck open.
       this.priorityTimers.set(userId,setTimeout(()=>{
-        this.priorityHeld.set(userId,false); this.priorityTimers.delete(userId); this.stopIfIdle(userId);
+        this.clearPriorityUser(userId);
       },this.config.calloutAutoOffMs));
       this.startIfSpeaking(userId);
     }else{
-      this.priorityTimers.delete(userId);
-      this.stopIfIdle(userId);
+      this.clearPriorityUser(userId);
+    }
+  }
+
+  clearPriorityUser(userId){
+    clearTimeout(this.priorityTimers.get(userId));
+    this.priorityTimers.delete(userId);
+    this.priorityHeld.delete(userId);
+    this.prioritySources.delete(userId);
+    this.stopIfIdle(userId);
+  }
+
+  clearPrioritySource(source){
+    for(const [userId,pending] of this.pendingPriority || [])if(pending.source===source)this.pendingPriority.delete(userId);
+    for(const [userId,heldSource] of this.prioritySources){
+      if(source===heldSource)this.clearPriorityUser(userId);
     }
   }
 
@@ -374,21 +846,62 @@ class Session {
     );
   }
 
-  async destroy({preserveChannels=false}={}){
+  async disconnectTransport(){
     this.startCancelled=true;this.bridge?.reconcile();
     clearInterval(this.followTimer);if(this.voiceListener)this.guild.client.removeListener("voiceStateUpdate",this.voiceListener);this.followGeneration++;
     this.followPlayer?.stop(true);
-    for(const m of [this.calloutTimers,this.priorityTimers]) for(const t of m.values()) clearTimeout(t);
+    this.stopFollowFlags?.();this.stopFollowFlags=null;
+    this.clearSpeechWindows();
     const errors=[],pending=[];
     try{this.audio?.stop();}catch(e){errors.push(e);}
     // Invoke every relay immediately: no slow gateway request delays the next voice disconnect.
     for(const r of this.relays)try{pending.push(Promise.resolve(r.destroy()));}catch(e){errors.push(e);}
     try{if(this.main?.state?.status!=='destroyed')this.main?.destroy();this.main=null;}catch(e){errors.push(e);}
     for(const result of await Promise.allSettled(pending))if(result.status==='rejected')errors.push(result.reason);
-    // Occupied channels are retired without kicking listeners; the janitor deletes them when empty.
-    for(const c of preserveChannels?[]:this.createdChannels)try{await janitor.retire(c);}catch(e){errors.push(e);}
     if(errors.length)throw new AggregateError(errors,'Session cleanup failed; retry Stop.');
-    this.channels=[]; this.createdChannels=[];
+    this.relays=[];
+    this.audio=null;
+    this.followTarget=null;
+    this.mainChannelId=null;
+    this.followSignature=null;
+    this.followPending=false;
+    this.wiredReceivers=null;
+  }
+
+  // A confirmed dynamic-add channel that was never attached is still owned and cleaned up on End.
+  pendingOwnedChannelId(){
+    const id=this.pendingPartyAdd?.channelId;
+    return id && !this.channels.some(channel=>channel.id===id)?id:null;
+  }
+
+  async validateEndOptions(options){
+    if(!['move','disconnect'].includes(options.mode))throw Object.assign(Error('Choose a valid end mode.'),{status:400});
+    const pendingId=this.pendingOwnedChannelId();
+    const owned=[...this.createdChannels.map(channel=>channel.id),...(pendingId?[pendingId]:[])];
+    if(options.mode==='move'){
+      await janitor.validateDestination(this.guild,options.destinationId,owned);
+    }
+    for(const id of owned){
+      await janitor.validateCleanupSource(this.guild,id);
+    }
+  }
+
+  async destroy({preserveChannels=false,endOptions=null}={}){
+    if(endOptions)await this.validateEndOptions(endOptions);
+    this.music?.stop('destroy');
+    await this.disconnectTransport();
+    if(preserveChannels)return;
+    for(const channel of this.createdChannels){
+      if(endOptions)await janitor.cleanupOwned(this.guild,channel.id,endOptions,{id:channel.id,created:true});
+      else await janitor.retire(channel,this.logicalSessionId);
+    }
+    const pendingId=this.pendingOwnedChannelId();
+    if(pendingId){
+      if(endOptions)await janitor.cleanupOwned(this.guild,pendingId,endOptions,{id:pendingId,created:true});
+      else{const channel=await janitor.findVoiceChannel(this.guild,pendingId);if(channel)await janitor.retire(channel,this.logicalSessionId);}
+    }
+    this.channels=[];
+    this.createdChannels=[];
   }
 
   panel(){

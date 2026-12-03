@@ -2,12 +2,15 @@
 
 // REST channel discovery is bounded independently of Discord's retry queue.
 // A failed read is unknown, never an empty channel.
-async function readPresence(guild, ids, {voiceType, timeoutMs=3000}={}) {
+async function readPresence(guild, ids, {voiceType, timeoutMs=3000, maxLookups=Infinity}={}) {
+  let lookups = 0;
   return Promise.all([...new Set(ids)].map(async channelId => {
     let timer;
     try {
       if (!/^\d{15,25}$/.test(channelId)) throw Error('Invalid channel id');
-      const channel = guild.channels.cache.get(channelId) || await Promise.race([
+      const cached = guild.channels.cache.get(channelId);
+      if (!cached && ++lookups > maxLookups) throw Error('Channel lookup limit reached');
+      const channel = cached || await Promise.race([
         guild.channels.fetch(channelId),
         new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Channel lookup timed out')),timeoutMs);})
       ]);

@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
     pull_policy: build
-    image: shotcaller:latest
+    image: shotcaller:4.7.0   # release tag; equals package.json "version" (test/release-version.test.cjs)
     container_name: shotcaller
     restart: unless-stopped
     network_mode: host
@@ -26,6 +26,7 @@ services:
       - ADDITIONAL_CALLER_ROLE_NAME=${ADDITIONAL_CALLER_ROLE_NAME:-Shotcaller-People}
       - PARTY_CATEGORY_POSITION=${PARTY_CATEGORY_POSITION:-}
       - PARTY_PLACEMENT=${PARTY_PLACEMENT:-inplace}
+      - PARTY_CLOSE_DESTINATIONS=${PARTY_CLOSE_DESTINATIONS:-}
       - CONTROL_API_KEY=${CONTROL_API_KEY:-}
     volumes:
       - /opt/persistent_volume/shotcallerbot/data:/app/data

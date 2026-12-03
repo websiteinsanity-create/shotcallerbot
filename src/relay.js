@@ -17,6 +17,7 @@ class Relay {
     this.token = token;
     this.index = index;
     this.onFlags = opts.onFlags || null;
+    this.onPriorityReset = opts.onPriorityReset || null;
     this.onVoiceState=opts.onVoiceState || null;this.operation=opts.operation || null; // called with (userId, speakingFlags) from the raw voice socket
     this.readyTimeoutMs = opts.readyTimeoutMs || 20000; // login -> client ready
     this.voiceTimeoutMs = opts.voiceTimeoutMs || 20000; // join -> voice connection ready
@@ -26,8 +27,31 @@ class Relay {
     let account=accounts.get(token);if(!account){account={client:new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildVoiceStates]}),refs:0,login:null,guilds:new Set()};accounts.set(token,account);}this.account=account;account.refs++;this.client=account.client;
     this.gatewayHandlers=[];const listen=(event,fn)=>{this.client.on(event,fn);this.gatewayHandlers.push([event,fn]);};
     this.connection = null;
-    listen('shardDisconnect',()=>{this.disconnectedSince ||= Date.now();this.voicePlayer?.stop(true);this.onVoiceState?.(this.index,'gateway-disconnected',this);this.operation?.event('relay.gateway.disconnected',{relay:this.index+1});});
-    for(const event of ['shardResume','clientReady'])listen(event,()=>{if(this.connection){if(this.connection.state.status==='ready')this.disconnectedSince=null;this.onVoiceState?.(this.index,this.connection.state.status,this);}});
+    const belongsToShard=id=>this.shardId===undefined || id===this.shardId;
+    listen('shardDisconnect',(_event,id)=>{
+      if(!belongsToShard(id))return;
+      this.gatewayReconnecting=false;
+      this.disconnectedSince ||= Date.now();
+      this.onPriorityReset?.(this);
+      this.voicePlayer?.stop(true);
+      this.onVoiceState?.(this.index,'gateway-disconnected',this);
+      this.operation?.event('relay.gateway.disconnected',{relay:this.index+1});
+    });
+    listen('shardReconnecting',id=>{
+      if(!belongsToShard(id))return;
+      this.gatewayReconnecting=true;
+      this.onPriorityReset?.(this);
+      this.onVoiceState?.(this.index,'gateway-reconnecting',this);
+    });
+    const gatewayReady=()=>{
+      this.gatewayReconnecting=false;
+      if(this.connection){
+        if(this.connection.state.status==='ready')this.disconnectedSince=null;
+        this.onVoiceState?.(this.index,this.connection.state.status,this);
+      }
+    };
+    listen('shardResume',id=>{if(belongsToShard(id))gatewayReady();});
+    listen('clientReady',gatewayReady);
     // maxMissedFrames: by default the player gives up after 5 empty 20ms ticks (100ms). Network jitter easily causes
     // that, so let it ride out up to a second of gap instead of dropping the rest of the sentence.
     this.voicePlayer = createAudioPlayer({ behaviors: { maxMissedFrames: 50 } });
@@ -64,22 +88,43 @@ class Relay {
       selfDeaf:false,selfMute:false,
       group:`shotcaller-relay-${this.index}`
     });
-    this.connection.on("error",error=>this.operation?.event("relay.voice.error",{relay:this.index+1,channelId:channel.id,error}));
-    this.connection.on("stateChange",(oldS,newS)=>{
+    const connection=this.connection;
+    connection.on("error",error=>this.operation?.event("relay.voice.error",{relay:this.index+1,channelId:channel.id,error}));
+    connection.on("stateChange",(oldS,newS)=>{
+      if(this.connection!==connection || this.destroyed)return;
       this.operation?.event('relay.state',{relay:this.index+1,channelId:channel.id,from:oldS.status,to:newS.status});
-      if(newS.status!==VoiceConnectionStatus.Ready)this.voicePlayer.stop(true);
+      if(newS.status!==VoiceConnectionStatus.Ready){
+        this.onPriorityReset?.(this);
+        this.voicePlayer.stop(true);
+      }
       this.onVoiceState?.(this.index,newS.status,this);
     });
-    this.connection.subscribe(this.voicePlayer);
-    watchSpeakingFlags(this.connection,`relay ${this.index+1}`,this.onFlags);
+    connection.subscribe(this.voicePlayer);
+    this.stopWatchingFlags=watchSpeakingFlags(connection,`relay ${this.index+1}`,(user,flags)=>{
+      if(this.connection===connection && !this.destroyed && !this.gatewayReconnecting && this.client.isReady?.()!==false)this.onFlags?.(user,flags,this);
+    },()=>{if(this.connection===connection)this.onPriorityReset?.(this);});
   }
 
   async connect(channelId,guildId){
+    if(this.destroyed)throw Error(`Relay ${this.index+1} start cancelled.`);
     if(this.guildId && this.guildId!==guildId)throw Error('Relay connection is bound to one guild.');
+    if(this.channelId && this.channelId!==channelId)throw Error('Relay connection is bound to one channel.');
+    if(this.connecting)return this.connecting;
+    if(this.connection && this.connection.state.status!==VoiceConnectionStatus.Destroyed){
+      if(this.connection.state.status===VoiceConnectionStatus.Ready)return;
+      throw Error('Relay connection is already established and recovering.');
+    }
     if(!this.guildId){if(this.account.guilds.has(guildId))throw Error('Relay account already has a voice connection in this guild.');this.account.guilds.add(guildId);}
     this.channelId=channelId;this.guildId=guildId;
+    this.connecting=this.connectVoice(channelId,guildId);
+    try{await this.connecting;}finally{this.connecting=null;}
+  }
+
+  async connectVoice(channelId,guildId){
     const channel = await this.client.channels.fetch(channelId);
     if (!channel) throw new Error(`Relay ${this.index+1}: channel unavailable`);
+    if (channel.guild.id && channel.guild.id!==guildId) throw Error('Selected relay channel belongs to another guild.');
+    this.shardId=channel.guild.shardId;
     const permissions=channel.permissionsFor?.(channel.guild.members.me);
     if(permissions && !permissions.has([PermissionFlagsBits.ViewChannel,PermissionFlagsBits.Connect,PermissionFlagsBits.Speak]))throw Error(`Relay ${this.index+1} cannot view, connect or speak in the selected channel.`);
     // Don't call the relay "up" until its voice connection really is — a relay stuck anywhere else would
@@ -89,9 +134,11 @@ class Relay {
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       if(this.destroyed)throw Error(`Relay ${this.index+1} start cancelled.`);
       const started=Date.now();this.operation?.event("relay.connect",{relay:this.index+1,channelId,attempt,status:"starting"});
-      this._join(channel,guildId);
-      const connection=this.connection;
+      let connection;
       try {
+        this.stopWatchingFlags?.();
+        this._join(channel,guildId);
+        connection=this.connection;
         await entersState(connection, VoiceConnectionStatus.Ready, this.voiceTimeoutMs);
         if(this.destroyed || this.connection!==connection)throw Error("Relay start cancelled.");
         this.disconnectedSince=null;this.recoveryFailed=false;this._watchDrops();
@@ -100,10 +147,11 @@ class Relay {
         return;
       } catch (error) {
         lastError=error;
-        this.operation?.event("relay.connect.failed",{relay:this.index+1,channelId,attempt,durationMs:Date.now()-started,status:connection.state.status,error});
-        lastStatus = connection.state.status;
+        lastStatus = connection?.state.status || 'unknown';
+        this.operation?.event("relay.connect.failed",{relay:this.index+1,channelId,attempt,durationMs:Date.now()-started,status:lastStatus,error});
         if(this.destroyed)throw Error(`Relay ${this.index+1} start cancelled.`);
-        try { this.connection.destroy(); } catch {}
+        this.stopWatchingFlags?.();
+        try { this.connection?.destroy(); } catch {}
         this.connection = null;
         if(attempt<this.maxAttempts)await new Promise(resolve=>setTimeout(resolve,250*attempt));
       }
@@ -116,6 +164,7 @@ class Relay {
   _watchDrops(){
     const conn = this.connection;
     conn.on('stateChange',(_old,next)=>{
+      if(this.connection!==conn || this.destroyed)return;
       if(next.status===VoiceConnectionStatus.Ready){this.rejoins=0;this.recoveryFailed=false;this.disconnectedSince=null;return;}
       this.disconnectedSince ||= Date.now();
       if(!this.destroyed && this.connection===conn)this._recover(conn).catch(error=>this.operation?.event('relay.recovery.error',{relay:this.index+1,channelId:this.channelId,error}));
@@ -124,7 +173,7 @@ class Relay {
 
   async _recover(conn){
     if(this.recovering || this.destroyed || this.connection!==conn)return;
-    this.recovering=true;const started=Date.now();
+    this.recovering=true;
     try{
       this.disconnectedSince ||= Date.now();
       let attempt=0,warned=false;
@@ -133,8 +182,8 @@ class Relay {
         if(conn?.state.status===VoiceConnectionStatus.Ready){this.disconnectedSince=null;this.recoveryFailed=false;return;}
         if(Date.now()-this.disconnectedSince>=30000 && !warned){warned=true;this.recoveryFailed=true;this.operation?.event('relay.recovery.warning',{relay:this.index+1,channelId:this.channelId,durationMs:Date.now()-this.disconnectedSince});}
         try{
-          if(!conn || conn.state.status===VoiceConnectionStatus.Destroyed){await this.connect(this.channelId,this.guildId);return;}
-          await entersState(conn,VoiceConnectionStatus.Ready,this.graceMs);this.disconnectedSince=null;return;
+          if(!conn || conn.state.status===VoiceConnectionStatus.Destroyed)await this.connect(this.channelId,this.guildId);
+          else await entersState(conn,VoiceConnectionStatus.Ready,this.graceMs);
         }catch(error){
           if(this.destroyed)return;
           this.rejoins++;try{conn?.rejoin();}catch{}
@@ -160,6 +209,7 @@ class Relay {
   async destroy(){
     if(this.destroyed)return;this.destroyed=true;clearTimeout(this.recoveryTimer);this.recoveryWake?.();for(const [event,fn] of this.gatewayHandlers)this.client.removeListener(event,fn);
     const errors=[];
+    try { this.stopWatchingFlags?.(); } catch(e) { errors.push(e); }
     try { this.voicePlayer.stop(true); } catch(e) { errors.push(e); }
     try { this.connection?.destroy(); } catch(e) { errors.push(e); }
     this.connection = null;
