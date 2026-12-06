@@ -15,7 +15,7 @@ const { Session } = sessionModule;
 const MAX_ADDITIONAL_CALLERS = sessionModule.MAX_ADDITIONAL_CALLERS || 16;
 const lastchannel = require("./lastchannel");
 const { diagnosticsFor } = require("./diagnostics");
-const {idOf,reserveStart,completeStart,endSession,restartSession,closeParty,createParty,cancelStart,reconcilePartyAdd,resolvePendingPartyAdd,resolvePendingCreate}=require("./lifecycle");
+const {idOf,reserveStart,completeStart,endSession,restartSession,closeParty,createParty,distributePlayers,cancelStart,reconcilePartyAdd,resolvePendingPartyAdd,resolvePendingCreate}=require("./lifecycle");
 const {preflight}=require("./preflight");
 const {createOperation,operationId,recentOperations}=require("./operations");
 const newOperation=(guildId,id,sessionId)=>createOperation({id,guildId,sessionId,secrets:[config.mainToken,config.controlApiKey,...config.relayTokens]});
@@ -298,6 +298,9 @@ async function handleApi(req, res, sessions, client) {
       // SEC-6: only guilds this bot is in have a music library; unknown IDs never create storage. The admin
       // header is GuildHub's per-guild administrator approval (D10: each guild manages its own local music).
       if (!client?.guilds?.cache?.has?.(guildId)) { send(res, 404, { error: "This bot is not in that server." }); return true; }
+      if (config.musicGuildId && guildId !== config.musicGuildId) {
+        send(res, 403, { error: "Music is enabled only for the configured guild." }); return true;
+      }
       const guildAdmin = req.headers["x-shotcaller-admin"] === "true";
       if (req.method === "GET") {
         send(res, 200, await sessions.music.command(guildId, "state")); return true;
@@ -434,7 +437,7 @@ async function handleApi(req, res, sessions, client) {
       return true;
     }
 
-    if (["/restart", "/add-party", "/close-party", "/reconcile-party-add", "/resolve-party-add", "/resolve-pending-create"].includes(sub) && req.method === "POST") {
+    if (["/restart", "/add-party", "/close-party", "/distribute", "/reconcile-party-add", "/resolve-party-add", "/resolve-pending-create"].includes(sub) && req.method === "POST") {
       const body = await readJsonBody(req);
       if (sessions.get(guildId) !== s || body.sessionId !== idOf(s)) {
         send(res, 409, { error: "Session changed. Refresh and try again." });
@@ -457,6 +460,21 @@ async function handleApi(req, res, sessions, client) {
         const resolve = sub === "/resolve-party-add" ? resolvePendingPartyAdd : resolvePendingCreate;
         const { party } = await resolve(sessions, guildId, body.sessionId, { confirmAbsent: body.confirmAbsent === true });
         send(res, 200, { ...sessionStatus(sessions.get(guildId), client), party });
+        return true;
+      }
+      if (sub === "/distribute") {
+        // Session controls 2026-12-03: explicit, operator-started distribution of staged players (see
+        // Session.distributePlayers). The assignments are GuildHub's party plan; at most 300 entries.
+        const sourceChannelId = String(body.sourceChannelId || "");
+        const list = body.assignments;
+        if (!/^\d{15,25}$/.test(sourceChannelId)) { send(res, 400, { error: "Choose the staging voice channel to move players from." }); return true; }
+        if (!Array.isArray(list) || list.length > 300 || !list.every(item => item && typeof item === "object" &&
+            /^\d{15,25}$/.test(String(item.userId || "")) && /^\d{15,25}$/.test(String(item.channelId || "")))) {
+          send(res, 400, { error: "assignments must be a list of at most 300 {userId, channelId} Discord IDs." }); return true;
+        }
+        const result = await distributePlayers(sessions, guildId, body.sessionId, { sourceChannelId,
+          assignments: list.map(item => ({ userId: String(item.userId), channelId: String(item.channelId) })) });
+        send(res, 200, { ...sessionStatus(sessions.get(guildId), client), distribution: result.party });
         return true;
       }
       const channelId = String(body.channelId || "");

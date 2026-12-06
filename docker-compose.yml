@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
     pull_policy: build
-    image: shotcaller:4.7.0   # release tag; equals package.json "version" (test/release-version.test.cjs)
+    image: shotcaller:4.7.1   # release tag; equals package.json "version" (test/release-version.test.cjs)
     container_name: shotcaller
     restart: unless-stopped
     network_mode: host
@@ -28,6 +28,8 @@ services:
       - PARTY_PLACEMENT=${PARTY_PLACEMENT:-inplace}
       - PARTY_CLOSE_DESTINATIONS=${PARTY_CLOSE_DESTINATIONS:-}
       - CONTROL_API_KEY=${CONTROL_API_KEY:-}
+      - SHOTCALLER_MUSIC_ENABLED=${SHOTCALLER_MUSIC_ENABLED:-0}
+      - SHOTCALLER_FFMPEG_PATH=${SHOTCALLER_FFMPEG_PATH:-/usr/bin/ffmpeg}
     volumes:
       - /opt/persistent_volume/shotcallerbot/data:/app/data
     healthcheck:

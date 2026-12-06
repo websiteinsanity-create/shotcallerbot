@@ -221,6 +221,12 @@ function closeParty(sessions,guildId,expectedId,channelId,options){
  });
 }
 
+// Session controls 2026-12-03: explicit distribution of staged players. Runs as a party operation, so it never
+// overlaps Add, Close, Restart, End or Pause, and it is bound to the session the operator saw (expectedId).
+function distributePlayers(sessions,guildId,expectedId,plan){
+ return withPartyOperation(sessions,guildId,expectedId,'distributing',session=>session.distributePlayers(plan));
+}
+
 function queuePartyRecovery(sessions,guildId,channelId){
  const current=sessions.get(guildId);
  // SES-4: a delete event during Restart, End validation, restore or start must not be lost.
@@ -248,4 +254,4 @@ async function recoverQueuedParty(sessions,guildId){
 }
 
 module.exports={sameEndOptions,idOf,activeSession,reserveStart,completeStart,cancelStart,stopSession,endSession,restartSession,
- createParty,reconcilePartyAdd,resolvePendingPartyAdd,resolvePendingCreate,closeParty,queuePartyRecovery,recoverQueuedParty};
+ createParty,reconcilePartyAdd,resolvePendingPartyAdd,resolvePendingCreate,closeParty,distributePlayers,queuePartyRecovery,recoverQueuedParty};
