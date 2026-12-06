@@ -4,10 +4,10 @@
 # evidence and builds with:  --build-arg NODE_IMAGE=node:22.23.4-bookworm-slim@sha256:<digest>
 ARG NODE_IMAGE=node:22.23.4-bookworm-slim
 FROM ${NODE_IMAGE}
-# Release identification (4.7.1). Must equal package.json "version" and the docker-compose.yml image tag
+# Release identification (4.7.0). Must equal package.json "version" and the docker-compose.yml image tag
 # (checked by test/release-version.test.cjs).
 LABEL org.opencontainers.image.title="shotcaller" \
-      org.opencontainers.image.version="4.7.1"
+      org.opencontainers.image.version="4.7.0"
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ ffmpeg && rm -rf /var/lib/apt/lists/*
 COPY package*.json ./
