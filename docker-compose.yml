@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
     pull_policy: build
-    image: shotcaller:4.7.0   # release tag; equals package.json "version" (test/release-version.test.cjs)
+    image: shotcaller:4.7.1   # release tag; equals package.json "version" (test/release-version.test.cjs)
     container_name: shotcaller
     restart: unless-stopped
     network_mode: host
