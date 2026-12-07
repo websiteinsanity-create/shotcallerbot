@@ -13,7 +13,7 @@ const {canUse,canBridge}=require("./permissions");
 const {handleApi}=require("./api");
 const lastchannel=require("./lastchannel");
 const {activeSession,reserveStart,completeStart,stopSession,restartSession,queuePartyRecovery}=require("./lifecycle");
-const {createMusicControl}=require("./optional-playback");
+const {createMusicControl,readMusicConfig}=require("./optional-playback");
 
 if(!config.mainToken||!config.clientId) throw new Error("Set MAIN_BOT_TOKEN and CLIENT_ID in .env");
 
@@ -28,9 +28,9 @@ const client=new Client({intents:[
 const sessions=new Map();
 const {Runtime}=require('./runtime');
 const runtime=new Runtime(sessions,client,{...config,forwardRuntime:true});
-const musicConfigs=new Map(); // Do not activate older autoplay or entrance configurations in this release.
+const musicConfigs=readMusicConfig(config.dataDir);
 const music=createMusicControl(sessions,musicConfigs,console.warn,{
-  dataDir:config.dataDir,enabled:config.musicEnabled,decoderPath:config.musicDecoderPath,guildScope:config.musicGuildId,manualOnly:true
+  dataDir:config.dataDir,enabled:config.musicEnabled,decoderPath:config.musicDecoderPath
 });
 sessions.music=music;
 

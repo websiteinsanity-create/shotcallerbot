@@ -9,7 +9,7 @@ FROM ${NODE_IMAGE}
 LABEL org.opencontainers.image.title="shotcaller" \
       org.opencontainers.image.version="4.7.0"
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ ffmpeg && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY . .
