@@ -78,7 +78,6 @@ function createMusicControl(sessions, configs, warn = console.warn, options) {
   const recoveringShards = new Set();
   const library = options?.enabled === true && options.dataDir ? new MusicLibrary(options) : null;
   const enabled = options === undefined || !!library;
-  const inScope = id => !options?.guildScope || id === options.guildScope;
   const settings = new Map();
   const settingsLoads = new Map();
   const queues = new WeakMap();
@@ -95,7 +94,7 @@ function createMusicControl(sessions, configs, warn = console.warn, options) {
   }
   function configuredEntrance(guildId) {
     const entrance = settings.get(guildId)?.entrance;
-    if (options?.manualOnly || !entrance?.enabled) return null;
+    if (!entrance?.enabled) return null;
     const clips = new Map(Object.entries(entrance.clips));
     return { ...entrance, clips, callerIds: new Set(clips.keys()), volume: entrance.volume / 100,
       cooldownMs: entrance.cooldownSeconds * 1000,
@@ -127,7 +126,7 @@ function createMusicControl(sessions, configs, warn = console.warn, options) {
     return [...sessions.values()].filter(record => (record.session || record).music?.active).length;
   }
   function sessionMusic(session) {
-    if (!enabled || !session?.guild || !inScope(session.guild.id) || (!library && !configs.has(session.guild.id))) return null;
+    if (!enabled || !session?.guild || (!library && !configs.has(session.guild.id))) return null;
     const guild = session.guild;
     const config = session.music?.config || { ...configs.get(guild.id) };
     if (library && settings.get(guild.id)?.entrance) config.entrance = configuredEntrance(guild.id);
@@ -255,7 +254,6 @@ function createMusicControl(sessions, configs, warn = console.warn, options) {
         if (action === "state") return { enabled: false };
         throw fault(503, "Music remains disabled pending runtime validation.");
       }
-      if (!inScope(guildId)) throw fault(403, "Music is enabled only for the configured guild.");
       const session = activeSession(sessions, guildId);
       if (action === "upload") return library.upload(guildId, body);
       if (action === "delete") {
@@ -285,10 +283,6 @@ function createMusicControl(sessions, configs, warn = console.warn, options) {
       }
       if (body.mode === "alliance-shared") return sharedCommand(guildId, action, body);
       if (!session) throw fault(409, "Music requires an active session.");
-      if (options?.manualOnly && (activeSession(sessions, guildId) !== session ||
-          typeof body.sessionId !== "string" || body.sessionId !== session.sessionId)) {
-        throw fault(409, "This session changed. Refresh before changing music.");
-      }
       if (body.mode !== undefined && body.mode !== "guild-internal") throw fault(400, "Unknown playback mode.");
       return controlQueue(queueFor(session), guildId, action, body);
     },
@@ -301,7 +295,7 @@ function createMusicControl(sessions, configs, warn = console.warn, options) {
     },
     async onVoiceState(oldState, newState) {
       const guild = newState.guild;
-      if (options?.manualOnly || !inScope(guild.id) || oldState.channelId === newState.channelId) return;
+      if (oldState.channelId === newState.channelId) return;
       const record = sessions.get(guild.id);
       const session = record?.session || record;
       if (library && session) await guildSettings(guild.id);
@@ -321,13 +315,13 @@ function createMusicControl(sessions, configs, warn = console.warn, options) {
     },
     async sessionPaused(session) {
       session.music?.onPaused();
-      if (!library || options?.manualOnly || !inScope(session.guild.id)) return false;
+      if (!library) return false;
       const { pauseAutoplay, channelId } = await guildSettings(session.guild.id);
       if (!pauseAutoplay || !channelId || !session.paused) return false;
       return queueFor(session).play(channelId, undefined, "pause");
     },
     async sessionResumed(session) {
-      if (!library || options?.manualOnly || !inScope(session.guild.id)) return false;
+      if (!library) return false;
       const guild = session.guild;
       await guildSettings(guild.id);
       const music = sessionMusic(session);

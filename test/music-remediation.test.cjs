@@ -155,37 +155,3 @@ test('shared playback is separately gated and stops both exact outputs when dele
   mixers[0].mixer.tick();
   assert.deepEqual(mixers.map(item=>item.mixer.optional),[null,null]);
 });
-
-
-test('hotfix scope: full upload/play/PTT/stop with active session binding and no autoplay',async t=>{
-  const dataDir=await scratch(t);
-  const {mixer,frames}=mixerFixture();
-  t.after(()=>mixer.stop());
-  const guild={id:guildId,available:true,shardId:0,client:{isReady:()=>true}};
-  const relay={channelId,guildId,client:{isReady:()=>true},connection:{state:{status:'ready'}}};
-  const session={sessionId:'current',guild,channels:[{id:channelId}],relays:[relay],
-    audio:{streams:new Map(),mixer:()=>mixer},priorityHeld:new Map(),calloutOpen:new Map(),canCallout:()=>true};
-  const sessions=new Map([[guildId,session]]);
-  const music=createMusicControl(sessions,new Map(),undefined,{enabled:true,dataDir,guildScope:guildId,manualOnly:true});
-  await assert.rejects(music.command(partnerId,'upload',upload(10000)),{status:403});
-  const fixture = upload(10000);
-  const old = Buffer.from(fixture.base64, 'base64');
-  const media = Buffer.concat([old, pcm(10000), pcm(10000), pcm(10000)]);
-  media.writeUInt32LE(media.length - 8, 4);
-  media.writeUInt32LE(media.length - 44, 40);
-  fixture.base64 = media.toString('base64');
-  const track=await music.command(guildId,'upload',fixture);
-  const reopened=createMusicControl(new Map(),new Map(),undefined,{enabled:true,dataDir,guildScope:guildId,manualOnly:true});
-  assert.equal((await reopened.command(guildId,'state')).tracks[0].id,track.id);
-  await assert.rejects(music.command(guildId,'play',{sessionId:'stale',channelId,trackId:track.id}),{status:409});
-  const current=await music.command(guildId,'play',{sessionId:'current',channelId,trackId:track.id});
-  assert.equal(current.current,track.id);
-  mixer.tick();assert.equal(frames.at(-1),5000);
-  session.priorityHeld.set(caller,true);
-  session.music.onPriority();
-  mixer.tick();assert.equal(frames.at(-1),0);
-  mixer.add('voice');mixer.push('voice',pcm(31000));mixer.tick();assert.equal(frames.at(-1),31000);
-  assert.equal((await music.command(guildId,'stop',{sessionId:'current'})).current,null);
-  assert.equal(await music.sessionPaused(session),false);
-  assert.equal(await music.sessionResumed(session),false);
-});
