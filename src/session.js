@@ -421,6 +421,65 @@ class Session {
     return items;
   }
 
+  // Session controls 2026-12-03 (item 3): an explicit operator action that moves the given users from one staging
+  // voice channel into their assigned party channels of THIS session. The assignments come from GuildHub's party
+  // plan; this method only executes them, under the same rules as party cleanup (janitor): both ends are verified
+  // channels of this guild with the bot's permissions, every user is re-checked right before the move, bots are
+  // never moved, nobody outside the staging channel is touched, and a failed move is reported, never replaced by a
+  // disconnect. Nothing here runs automatically (not on start, pause, resume or restart).
+  async distributePlayers({sourceChannelId,assignments}){
+    if(this.pendingPartyAdd || this.pendingPartyClose || this.pendingCreate!=null)throw operationConflict('Complete the pending party operation before moving players.');
+    const sessionIds=new Set(this.channels.map(channel=>channel.id));
+    let source;
+    try{source=await janitor.validateCleanupSource(this.guild,sourceChannelId);}
+    catch(error){
+      if(error.status)throw error;   // 403: the bot may not move users out of the staging channel
+      source=null;                   // not a voice channel of this guild (e.g. a partner guild's channel)
+    }
+    if(!source)throw Object.assign(Error('The staging voice channel is not available in this server.'),{status:409});
+    const plan=new Map();
+    for(const item of assignments){
+      if(plan.has(item.userId) && plan.get(item.userId)!==item.channelId)plan.set(item.userId,null);   // conflicting entries: never guess
+      else plan.set(item.userId,item.channelId);
+    }
+    const targets=new Map();
+    for(const channelId of new Set([...plan.values()].filter(Boolean))){
+      if(!sessionIds.has(channelId)){targets.set(channelId,null);continue;}
+      try{targets.set(channelId,await janitor.validateDestination(this.guild,channelId,[]));}
+      catch(error){targets.set(channelId,{error});}
+    }
+    const moved=[],skipped=[];
+    let unassigned=0;
+    const voiceStates=[...(this.guild.voiceStates?.cache?.values?.() || [])].filter(voice=>voice.channelId===source.id);
+    for(const voice of voiceStates){
+      const member=voice.member || this.guild.members?.cache?.get(voice.id);
+      if(member?.user?.bot)continue;                                   // bots are not players and are never counted or moved
+      if(!plan.has(voice.id)){unassigned++;continue;}                  // unassigned users stay where they are
+    }
+    for(const [userId,channelId] of plan){
+      const skip=reason=>skipped.push({userId,reason});
+      const voice=this.guild.voiceStates?.cache?.get(userId);
+      if(!voice || voice.channelId!==source.id){skip('not-in-staging');continue;}
+      let member=voice.member || this.guild.members?.cache?.get(userId);
+      if(member?.user?.bot){skip('bot');continue;}
+      if(!channelId){skip('conflicting-assignment');continue;}
+      if(channelId===source.id){skip('already-in-party');continue;}
+      const target=targets.get(channelId);
+      if(!target){skip('not-in-session');continue;}
+      if(target.error){skip(target.error.status===403?'missing-permission':'target-unavailable');continue;}
+      if(target.full){skip('target-full');continue;}
+      try{
+        member=member || await this.guild.members.fetch(userId);
+        if(member?.user?.bot){skip('bot');continue;}
+        // A user may have left or moved on their own while the plan was being executed.
+        if(this.guild.voiceStates?.cache?.get(userId)?.channelId!==source.id){skip('not-in-staging');continue;}
+        await member.voice.setChannel(target,'Shotcaller: operator distributed players to their party channels');
+        moved.push({userId,channelId});
+      }catch{skip('move-failed');}
+    }
+    return{sourceChannelId:source.id,moved,skipped,unassigned};
+  }
+
   async closeParty(channelId,options){
     if(this.pendingPartyAdd || this.pendingCreate!=null)throw operationConflict('Resolve pending party creation before closing another party.');
     const index=this.channels.findIndex(channel=>channel.id===channelId);
