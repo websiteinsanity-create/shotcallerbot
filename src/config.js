@@ -26,9 +26,10 @@ module.exports = {
   partyPlacement: (process.env.PARTY_PLACEMENT || "inplace").toLowerCase() === "category" ? "category" : "inplace",
   // Where the bot keeps its small list of the channels it created (so leftovers can be found after a restart).
   dataDir: process.env.DATA_DIR || "./data",
-  // Activation is deliberately absent in this candidate until measured Discord voice validation.
-  musicEnabled: false,
-  musicDecoderPath: process.env.SHOTCALLER_FFMPEG_PATH || undefined,
+  // Explicit opt-in; scope this hotfix to the configured Insanity guild, not Alliance.
+  musicEnabled: process.env.SHOTCALLER_MUSIC_ENABLED === "1" && /^\d{15,25}$/.test(process.env.INSANITY_GUILD_ID || ""),
+  musicGuildId: process.env.INSANITY_GUILD_ID || "",
+  musicDecoderPath: process.env.SHOTCALLER_FFMPEG_PATH || "/usr/bin/ffmpeg",
   // Where the Shotcaller category sits in the channel list (0 = very top). Leave unset to put it wherever you
   // dragged it — the bot reuses the same category every game, so a manual drag sticks.
   partyCategoryPosition: (() => { const r = process.env.PARTY_CATEGORY_POSITION; return r !== undefined && r.trim() !== "" && Number.isInteger(Number(r)) && Number(r) >= 0 ? Number(r) : null; })(),
